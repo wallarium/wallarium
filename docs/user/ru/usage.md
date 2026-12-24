@@ -207,8 +207,8 @@ wallarium preview "$P" --assets "$A" $WORKERS \
 wallarium manager status                    # мониторы, обои, состояние, проблемы
 wallarium manager pause  --output eDP-1     # пауза на одном мониторе (--output можно повторять)
 wallarium manager resume --output eDP-1
-wallarium manager stop                      # остановить обои (назначения сохраняются)
-wallarium manager start                     # снова запустить сохранённые назначения
+wallarium manager stop                      # остановить обои (выбор сохраняется)
+wallarium manager start                     # запустить их снова; с --output — и там, где служба сдалась
 wallarium manager recover                   # попробовать снова там, где служба сдалась
 wallarium manager change --config change.json    # изменить обои и настройки из файла
 ```

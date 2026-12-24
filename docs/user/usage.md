@@ -194,8 +194,8 @@ settings file again. Stopped monitors stay stopped; previous failures are forgot
 wallarium manager status                    # monitors, wallpapers, state, problems
 wallarium manager pause  --output eDP-1     # pause one monitor (repeat --output)
 wallarium manager resume --output eDP-1
-wallarium manager stop                      # stop the wallpapers (assignments are kept)
-wallarium manager start                     # start the saved assignments again
+wallarium manager stop                      # stop the wallpapers (your choice is kept)
+wallarium manager start                     # start them again; with --output also one the service gave up
 wallarium manager recover                   # try again where the service has given up
 wallarium manager change --config change.json    # change wallpapers and settings from a file
 ```

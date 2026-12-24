@@ -511,9 +511,10 @@ still in the application menu.
   wallpapers Wallarium 0.1.0 needs `wallarium-cef158-bin`; remove the old runtime with
   `sudo pacman -R wallarium-cef135-bin`.
 
-There are no migrations between versions: if the saved state format changed, the old file is moved
-aside as `<name>.old-v<N>`, the service starts clean and you choose your wallpapers again. Your
-Steam library is never touched.
+Your settings file, `~/.config/wallarium/config.toml`, is kept between versions. If the format of what the
+service remembers for itself has changed, the old file is moved aside as `<name>.old-v<N>` and that part starts
+clean. Version 0.1.0 and earlier had no settings file: after an update from them you choose your wallpapers
+again. Your Steam library is never touched.
 
 ## Uninstalling
 

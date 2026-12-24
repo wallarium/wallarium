@@ -70,7 +70,7 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         outputs: Option<OutputSet>,
     },
-    /// Restart the last confirmed state.
+    /// Try again what the outputs are to show, with no failure held against it.
     Recover {
         /// Restrict to these outputs.
         #[serde(default, skip_serializing_if = "Option::is_none")]

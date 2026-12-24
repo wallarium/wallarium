@@ -5,6 +5,7 @@ English | [Русский](ru/configuration.md)
 Almost everything here can be changed in the picker. This page explains what the settings do,
 their defaults, and how to set them from the command line or a file.
 
+- [The settings file](#the-settings-file)
 - [Defaults](#defaults)
 - [Frame rate](#frame-rate)
 - [Placement](#placement)
@@ -13,9 +14,42 @@ their defaults, and how to set them from the command line or a file.
 - [Mouse input](#mouse-input)
 - [Sound](#sound)
 - [Web wallpapers](#web-wallpapers)
-- [Assignments from a file](#assignments-from-a-file)
+- [Settings from the command line](#settings-from-the-command-line)
 - [Choosing the GPU and system tools](#choosing-the-gpu-and-system-tools)
 - [Files and folders](#files-and-folders)
+
+## The settings file
+
+Everything you choose is kept in one text file, `~/.config/wallarium/config.toml`: wallpapers, frame rates,
+sound, power rules and the settings of the window. Copy it to another computer and it looks the same there.
+
+```toml
+[monitor.any]                   # every monitor, unless a section below says otherwise
+wallpaper = 2282120494          # Workshop number, or the name of a folder in your library
+fps = 60
+
+[monitor."DELL U2720Q"]         # one monitor by its model, on any connector
+wallpaper = "aurora"
+fps = "refresh/2"
+
+[monitor.eDP-1]                 # one monitor by its connector
+when_covered = "pause"
+
+[wallpaper.2282120494]          # the wallpaper itself, wherever it is shown
+volume = 30
+
+[power]
+on_battery = "20 fps"
+```
+
+- **Edit it or use the picker, as you like.** The service follows the file: a saved edit takes effect at once.
+  The picker writes to the same file and changes only the lines it has to; your comments stay.
+- **A new wallpaper is written down once it is on screen.** If it does not come up, the previous one stays and
+  the file is not changed.
+- **A mistake in the file** does not take your wallpapers away: the last good text stays in force and the
+  picker says so. `wallarium config check` lists every mistake with its line and how to correct it.
+- **A wallpaper that this computer does not have** affects only its own monitor, which keeps the previous one.
+- If you **stopped** a monitor, editing the file does not start it again unless you give it another wallpaper.
 
 ## Defaults
 
@@ -45,10 +79,10 @@ Only values that differ from the defaults are saved.
 Each monitor has its own limit, 1 to 240 frames/s, default 30. It is an upper limit: a video plays
 at its own rate (24 or 30 frames/s) even with a limit of 60.
 
-- **Limit** (`fps_mode: cap`) keeps the average at or below the number. A limit that does not
+- **Limit** (`fps = 60`) keeps the average at or below the number. A limit that does not
   divide the monitor's refresh rate (60 on a 144 Hz panel) gives slightly uneven frame spacing.
-- **In step with the monitor** (`fps_mode: refresh-divisor`, `divisor` 1 to 8) shows a frame on
-  every n-th refresh: 144 Hz with divisor 3 is an even 48 frames/s.
+- **In step with the monitor** (`fps = "refresh"`, or `"refresh/2"` to `"refresh/8"`) shows a frame on
+  every n-th refresh: 144 Hz with `"refresh/3"` is an even 48 frames/s.
 
 30 frames/s is plenty for most wallpapers and halves the cost compared with 60.
 
@@ -230,9 +264,9 @@ computer, the change is accepted, the previous wallpaper stays, and the command 
 |---|---|
 | `~/.config/wallarium/config.toml` | Your settings: a text file you can edit and copy to another computer |
 | `~/.cache/wallarium/` | Catalog index, thumbnails, compatibility results, and the scene cache (`scene-cache/`: compiled shaders, GPU pipelines and decoded images, at most 640 MiB, 512 MiB of it images). You can delete `scene-cache/` at any time: the next show of a wallpaper fills it again |
-| `~/.local/state/wallarium/` | The picker's sorting and filters (`window.json`). Saved assignments, wallpaper and manager settings, enabled monitors, and the monitor registry (survive logout and reboot) |
+| `~/.local/state/wallarium/` | The picker's sorting and filters (`window.json`), the monitors the service has seen, which of them you stopped and what last ran on them (`outputs.json`), and a copy of the last good settings (`last-good.toml`). They survive logout and reboot |
 | `$XDG_RUNTIME_DIR/wallarium/store/` | Linux runtime state, cleared when the runtime directory is removed after the last logout or at reboot |
 | `~/.local/share/wallarium/install.json` | Where the engine, its helpers and the CEF runtime are installed (`/usr/share/wallarium/install.json` for packages) |
 
 The state folders are private to you. When a file was written by a version with a different format,
-it is moved aside as `<name>.old-v<N>` and Wallarium starts with defaults.
+it is moved aside as `<name>.old-v<N>` and Wallarium starts with defaults for it. Your `config.toml` is never moved aside.
