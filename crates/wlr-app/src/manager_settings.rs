@@ -1377,11 +1377,12 @@ impl Server {
     /// Waits for the first reading and wants what it asks for: a command that comes
     /// right after the start finds the monitors as the file has them.
     pub(super) fn begin_with_settings(&mut self, stop: &wlr_platform::StopToken) -> Result<()> {
+        let Some(desk) = self.settings.clone() else {
+            return Ok(());
+        };
         // The monitors of the first round of the watch.
         self.poll_outputs()?;
-        if let Some(desk) = &self.settings {
-            desk.wait_until_known(Instant::now() + FIRST_READING);
-        }
+        desk.wait_until_known(Instant::now() + FIRST_READING);
         self.poll_settings(stop)
     }
 
@@ -1390,6 +1391,10 @@ impl Server {
         let Some(desk) = self.settings.clone() else {
             return Ok(());
         };
+        // Until the processes of the previous manager have ended, nothing starts.
+        if self.previous.is_some() {
+            return Ok(());
+        }
         for (output, why) in desk.take_failed() {
             self.stand_in(&desk, &output, why);
         }

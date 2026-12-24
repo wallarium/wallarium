@@ -456,9 +456,9 @@ fn a_switched_off_output_goes_dark_and_the_others_are_not_restarted() {
     server.apply_topology(actions).unwrap();
     assert!(member(server, "C").stop_requested);
     // Already leaving: nothing more is sent.
-    assert!(!server.release_group_member("desk", "C").unwrap());
+    assert!(!server.release_group_member("desk", "C", None).unwrap());
     // Not a member of that process.
-    assert!(!server.release_group_member("other", "A").unwrap());
+    assert!(!server.release_group_member("other", "A", None).unwrap());
     member_stopped(&mut fixture, "C");
     let server = &fixture.base.server;
     assert_eq!(member(server, "C").stage, MemberStage::CancelledUnbound);
@@ -477,7 +477,11 @@ fn a_switched_off_output_goes_dark_and_the_others_are_not_restarted() {
             fixture
                 .base
                 .server
-                .release_group_member("desk", output)
+                .release_group_member(
+                    "desk",
+                    output,
+                    Some(crate::manager_runtime::leave::Claim::OutputHeld)
+                )
                 .unwrap()
         );
         member_stopped(&mut fixture, output);

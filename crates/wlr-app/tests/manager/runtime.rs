@@ -487,7 +487,6 @@ pub(super) fn child_worker(
         error: None,
         exhausted: None,
         exhaustion_recorded: std::cell::Cell::new(false),
-        handoff_exhaustion: None,
         compositor_lost: false,
         gpu_end: None,
         closed: false,
@@ -1119,7 +1118,7 @@ fn fenced_active_stop_rearms_the_grace_deadline() {
         .recovery
         .test_hold_removable_generation("A", worker.ticket, &fixture.root);
     assert!(server.recovery.fenced(worker.ticket));
-    stop_worker(&mut worker).unwrap();
+    stop_worker(&mut worker, crate::manager_runtime::leave::Leave::test()).unwrap();
     peer.set_nonblocking(true).unwrap();
     let read_stop_commands = |peer: &mut UnixStream| {
         let mut count = 0;
@@ -1176,7 +1175,11 @@ fn stopping_a_worker_that_hangs_up_after_the_signal_retires_it_without_failure()
     let (mut worker, peer) = fixture.hung_worker("A");
     peer.shutdown(std::net::Shutdown::Read).unwrap();
     let mut failures = OutputFailures::default();
-    stop_output_worker(&mut worker, &mut failures);
+    stop_output_worker(
+        &mut worker,
+        crate::manager_runtime::leave::Leave::test(),
+        &mut failures,
+    );
     assert_eq!(failures.failures, BTreeMap::new());
     assert_eq!(
         failures.workers.get("A"),
@@ -1209,7 +1212,7 @@ fn unscoped_active_stop_escalates_and_reports_failure_once() {
     let ticket = worker.ticket;
     let server = &mut fixture.server;
     server.recovery.test_hold_unfenced_generation("A", ticket);
-    stop_worker(&mut worker).unwrap();
+    stop_worker(&mut worker, crate::manager_runtime::leave::Leave::test()).unwrap();
     expect_stop_command(&mut peer);
     expire_kill_deadline(&mut worker);
     server.active.insert("A".into(), worker);
@@ -1235,7 +1238,7 @@ fn unscoped_active_stop_escalates_and_reports_failure_once() {
         "escalation consumed the deadline"
     );
     worker.stop_error = Some("original stop diagnostic".into());
-    stop_worker(worker).unwrap();
+    stop_worker(worker, crate::manager_runtime::leave::Leave::test()).unwrap();
     assert!(worker.stop == WorkerStop::Escalated);
     assert!(worker.deadline.is_none(), "repeat stop must stay a no-op");
     assert_eq!(
@@ -1265,7 +1268,7 @@ fn stopping_unscoped_active_worker() -> (Fixture, UnixStream) {
     server
         .recovery
         .test_hold_unfenced_generation("A", worker.ticket);
-    stop_worker(&mut worker).unwrap();
+    stop_worker(&mut worker, crate::manager_runtime::leave::Leave::test()).unwrap();
     expect_stop_command(&mut peer);
     server.active.insert("A".into(), worker);
     server.persist(None, true).unwrap();
@@ -1334,7 +1337,7 @@ fn unscoped_repeated_stop_keeps_the_first_escalation_deadline() {
     let worker = server.active.get_mut("A").unwrap();
     let kill_at = kill_deadline(worker);
     worker.deadline = Some(Instant::now() - Duration::from_secs(1));
-    stop_worker(worker).unwrap();
+    stop_worker(worker, crate::manager_runtime::leave::Leave::test()).unwrap();
     expect_stop_command(&mut peer);
     assert!(
         worker
@@ -1357,7 +1360,7 @@ fn unscoped_worker_exit_at_sigkill_is_a_normal_retirement() {
         .recovery
         .test_hold_unfenced_generation("A", worker.ticket);
     server.state.outputs.get_mut("A").unwrap().running = true;
-    stop_worker(&mut worker).unwrap();
+    stop_worker(&mut worker, crate::manager_runtime::leave::Leave::test()).unwrap();
     expect_stop_command(&mut peer);
     server.active.insert("A".into(), worker);
     server.persist(None, true).unwrap();
@@ -1567,7 +1570,7 @@ fn unscoped_closed_candidate_reports_refusal_after_sigkill_retry() {
     server.enabled.remove("A");
     let revision = server.revision;
     let worker = server.candidates.get_mut("A").unwrap();
-    stop_worker(worker).unwrap();
+    stop_worker(worker, crate::manager_runtime::leave::Leave::test()).unwrap();
     expect_stop_command(&mut peer);
     server.recovery.note(worker);
     worker.owned.fail_force_kill_for_test(1);
@@ -1610,7 +1613,7 @@ fn unscoped_closed_candidate_reports_protocol_error_after_escalation() {
     let revision = server.revision;
     let worker = server.candidates.get_mut("A").unwrap();
     let request = worker.ticket.request;
-    stop_worker(worker).unwrap();
+    stop_worker(worker, crate::manager_runtime::leave::Leave::test()).unwrap();
     expect_stop_command(&mut peer);
     server.recovery.note(worker);
     expire_kill_deadline(worker);
@@ -3141,7 +3144,9 @@ fn shutdown_reconciles_unpolled_clean_exit_and_stop_exit_race() {
         } else {
             // The stop write races a terminal peer, but a real clean ACK + exit
             // supersedes that transport error. No native resources exist here.
-            assert!(stop_worker(&mut worker).is_err());
+            assert!(
+                stop_worker(&mut worker, crate::manager_runtime::leave::Leave::test()).is_err()
+            );
             assert!(worker.stop_error.is_some());
         }
         fixture.server.active.insert("A".into(), worker);
@@ -3879,74 +3884,6 @@ fn poll_worker_end(fixture: &mut Fixture, recovery_first: bool, empty_scope: Opt
     outcome
 }
 
-// The old manager reported the legacy policy for this unfenced launch.
-// The worker's first action also checks the existing admission ordering.
-#[cfg(target_os = "linux")]
-#[test]
-fn uncovered_unfenced_launch_requires_durable_epoch_invalidation_before_spawn() {
-    for fail_sync in [false, true] {
-        let mut fixture = Fixture::new();
-        let web = fixture.web_assignment("A");
-        fixture.install(vec![web.clone()]);
-        let server = &mut fixture.server;
-        server.service_epoch = Some(
-            service_recovery::Epoch::test_undelegated_bootstrap(&server.store, &server.directory)
-                .unwrap(),
-        );
-        let engine = fixture.root.join("observe-epoch");
-        let observed = server.directory.join("coverage-at-spawn");
-        fs::write(
-            &engine,
-            "#!/usr/bin/python3\n\
-             import json, pathlib, sys\n\
-             state = pathlib.Path(sys.argv[sys.argv.index('--connect') + 1]).parent\n\
-             epoch = json.loads((state / 'service-epoch.json').read_text())\n\
-             (state / 'coverage-at-spawn').write_text(epoch['coverage'])\n",
-        )
-        .unwrap();
-        fs::set_permissions(&engine, fs::Permissions::from_mode(0o700)).unwrap();
-        server.engine = File::open(engine).unwrap();
-        server.persist(None, true).unwrap();
-        let before = server.store.read().unwrap();
-        if fail_sync {
-            server.store.fail_next_directory_sync();
-        }
-
-        let ticket = Ticket {
-            request: 11,
-            connection: 0,
-        };
-        let error = server.spawn(&web, ticket).err().unwrap();
-        let epoch = server.service_epoch.as_ref().unwrap().status();
-        assert_eq!(epoch["coverage"], "unsupported-backend");
-        assert_eq!(server.store.read().unwrap(), before);
-        let persisted: Value =
-            serde_json::from_slice(&server.store.read_service_epoch().unwrap().unwrap()).unwrap();
-        assert_eq!(persisted["coverage"], "unsupported-backend");
-        if fail_sync {
-            assert!(format!("{error:#}").contains("service epoch durability is unconfirmed"));
-            assert_eq!(epoch["durability_unknown"], true);
-            assert_eq!(
-                server.recovery.status()["generations"][0]["root_created"],
-                false
-            );
-            assert!(!observed.exists());
-            let next = Ticket {
-                request: 12,
-                ..ticket
-            };
-            let error = server.spawn(&web, next).err().unwrap();
-            assert!(format!("{error:#}").contains("admission blocked by durability failure"));
-            assert!(!observed.exists());
-        } else {
-            assert!(format!("{error:#}").contains("worker exited during handshake"));
-            assert_eq!(epoch["durability_unknown"], false);
-            assert_eq!(fs::read_to_string(observed).unwrap(), "unsupported-backend");
-        }
-        assert_eq!(server.recovery.status()["policy"], "unsupported");
-    }
-}
-
 // The old scope-proof path dropped the candidate without canceling its pending
 // ticket or recording unconfirmed cleanup when recovery saw the exit first.
 #[cfg(target_os = "linux")]
@@ -4532,9 +4469,15 @@ fn quiesce_refuses_only_what_a_shutdown_cannot_prove() {
         fixture.server.quiesce_state().is_ok(),
         "a diagnostic holds nothing"
     );
-    fixture.server.unclean_owner = true;
-    assert!(fixture.server.quiesce_state().is_err());
-    fixture.server.unclean_owner = false;
+    fixture.server.previous = Some(previous::Previous::for_test(
+        &fixture.server.directory,
+        std::process::id(),
+    ));
+    assert!(
+        fixture.server.quiesce_state().is_ok(),
+        "the next start looks for them itself"
+    );
+    fixture.server.previous = None;
     fixture.server.recovery.mark_shutdown_unclean();
     assert!(
         fixture.server.quiesce_state().is_err(),
@@ -4633,7 +4576,7 @@ fn quiesce_certifies_independent_output_in_recovery_required_without_worker() {
 fn a_new_service_keeps_only_requirements_that_wait_for_the_user() {
     use wlr_control::protocol::ProblemCode;
 
-    for attested in [true, false] {
+    {
         let mut fixture = Fixture::new();
         let assignments: Vec<_> = ["A", "B", "C"]
             .map(|name| fixture.scene_assignment(name))
@@ -4659,16 +4602,12 @@ fn a_new_service_keeps_only_requirements_that_wait_for_the_user() {
             .terminate(None, &wlr_platform::StopToken::default())
             .unwrap();
 
-        let next = next_service(&mut fixture, attested);
+        let next = next_service(&mut fixture, None);
         let required = |name: &str| {
             next.recovery_requirement(name)
                 .map(|problem| problem.code.clone())
         };
-        assert_eq!(
-            required("A"),
-            (!attested).then_some(ProblemCode::CleanupUnconfirmed),
-            "without the census nobody proved the old process gone"
-        );
+        assert_eq!(required("A"), None, "no process of the old service is left");
         assert_eq!(required("B"), Some(ProblemCode::RestartExhausted));
         assert_eq!(required("C"), None);
         for name in ["A", "B", "C"] {
@@ -4726,34 +4665,10 @@ fn a_saved_stop_holds_only_in_its_session_and_engine() {
     assert!(!holds(&saved, same), "its files are others");
 }
 
-/// The census of the service does not answer for a Store that its last
-/// manager left marked as owning processes.
+/// The manager of the next service over the stopped `fixture.server`'s Store.
+/// `area`: the process area of its unit, `None` without an attested one.
 #[cfg(target_os = "linux")]
-#[test]
-fn the_census_alone_does_not_settle_a_doubt() {
-    use wlr_control::protocol::ProblemCode;
-
-    for unclean in [false, true] {
-        let mut fixture = Fixture::new();
-        let assignment = fixture.assignment("A");
-        fixture.install(vec![assignment]);
-        let server = &mut fixture.server;
-        server.previous_doubts.insert(
-            "A".into(),
-            doubt::Doubt::new(ProblemCode::CleanupUnconfirmed, "before the stop").needed_by("A"),
-        );
-        let epoch =
-            service_recovery::synthetic_bootstrap(&server.store, &server.directory, 100).unwrap();
-        server.unclean_owner = unclean;
-        server.enter_service(epoch, owned_scope::Recovery::default());
-        assert_eq!(server.output_requires_recovery("A"), unclean);
-    }
-}
-
-/// The manager of the next service over the stopped `fixture.server`'s Store;
-/// `attested`: the service census answered.
-#[cfg(target_os = "linux")]
-pub(super) fn next_service(fixture: &mut Fixture, attested: bool) -> Server {
+pub(super) fn next_service(fixture: &mut Fixture, area: Option<cgroup::Group>) -> Server {
     let directory = fixture.server.directory.clone();
     let spare = fixture.root.join("spare-restore");
     let placeholder = Server::restore(
@@ -4764,14 +4679,15 @@ pub(super) fn next_service(fixture: &mut Fixture, attested: bool) -> Server {
     .unwrap();
     drop(std::mem::replace(&mut fixture.server, placeholder));
     let store = Store::reopen(&directory).unwrap();
-    let epoch = if attested {
-        service_recovery::synthetic_bootstrap(&store, &directory, 100).unwrap()
+    let epoch = if area.is_some() {
+        service_recovery::synthetic_bootstrap(&store, &directory, 100)
     } else {
-        service_recovery::bootstrap(&store, &directory).unwrap()
+        service_recovery::bootstrap(&store, &directory).0
     };
+    let previous = previous::Previous::new(&directory, area);
     let mut next =
         Server::restore(store, &directory, crate::desktop_id::DesktopId::for_test(1)).unwrap();
-    next.enter_service(epoch, owned_scope::Recovery::default());
+    next.enter_service(epoch, owned_scope::Recovery::default(), previous);
     next
 }
 
@@ -4860,7 +4776,7 @@ fn a_crash_before_the_first_frame_is_not_repeated_by_every_new_service() {
             server
                 .terminate(None, &wlr_platform::StopToken::default())
                 .unwrap();
-            let mut next = next_service(&mut fixture, true);
+            let mut next = next_service(&mut fixture, None);
             assert_eq!(next.launch_stop("A").cloned(), Some(required.clone()));
             assert_eq!(
                 next.held_at_restore(&["A".to_owned()].into()).unwrap(),
@@ -7559,7 +7475,11 @@ mod audio_withdrawal {
             ..handoff.withdrawal
         };
         let server = &mut handoff.fixture.server;
-        stop_worker(server.candidates.get_mut("A").unwrap()).unwrap();
+        stop_worker(
+            server.candidates.get_mut("A").unwrap(),
+            crate::manager_runtime::leave::Leave::test(),
+        )
+        .unwrap();
         let old = &server.active["A"];
         let old_ticket = old.ticket;
         let unsolicited = withdrawal_event(old, foreign);
@@ -7683,7 +7603,7 @@ mod audio_withdrawal {
             .unwrap();
 
         let old = handoff.fixture.server.active.get_mut("A").unwrap();
-        stop_worker(old).unwrap();
+        stop_worker(old, crate::manager_runtime::leave::Leave::test()).unwrap();
         assert_eq!(old.stage, Stage::Retiring);
         assert!(old.visual.withdrawal.is_none());
         assert!(old.visual.withdrawn);
@@ -9468,11 +9388,11 @@ fn candidate_reconfigure_after_first_present_reports_recovery_required() {
         json!({"event":"first-present-submitted","request":request,"sequence":sequence,"confirmation":1}),
         json!({"event":"configuring","request":request,"sequence":sequence + 1}),
     ] {
+        drop(take_journal());
         send(&mut candidate_peer, &event).unwrap();
+        server.poll_workers().unwrap();
     }
 
-    drop(take_journal());
-    server.poll_workers().unwrap();
     let lines = take_journal();
     assert_eq!(lines.len(), 1, "expected one candidate failure: {lines:?}");
     let line = &lines[0];
@@ -9741,12 +9661,11 @@ fn independent_web_without_epoch_coverage_restarts_after_an_unclean_exit() {
     server.enabled.insert("A".into());
     server.state.outputs.get_mut("A").unwrap().running = true;
     server.recovery.test_capability(&fixture.root);
-    let mut epoch =
-        service_recovery::synthetic_bootstrap(&server.store, &server.directory, 100).unwrap();
+    let mut epoch = service_recovery::synthetic_bootstrap(&server.store, &server.directory, 100);
     // An earlier launch the epoch could not contain ended its coverage.
     assert!(matches!(
         epoch
-            .admit(&server.store, &unresolved, &bootstrap(&unresolved), false)
+            .admit(&unresolved, &bootstrap(&unresolved), false)
             .unwrap(),
         service_recovery::Admission::Unsupported
     ));
@@ -10962,8 +10881,11 @@ fn web_group_bootstrap_carries_its_browser_scope_and_pointer() {
         "without the service epoch"
     );
     let directory = server.directory.clone();
-    server.service_epoch =
-        Some(service_recovery::synthetic_bootstrap(&server.store, &directory, 100).unwrap());
+    server.service_epoch = Some(service_recovery::synthetic_bootstrap(
+        &server.store,
+        &directory,
+        100,
+    ));
     assert_eq!(
         server.launch_containment(&owner, ticket, &message).unwrap(),
         beneath,

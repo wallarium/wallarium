@@ -20,6 +20,7 @@ use super::super::Server;
 use super::super::group_edit::{Desired, GroupEntry};
 use super::super::group_runtime::output_owners::{GroupSlot, Owner};
 use super::super::group_runtime::{GroupSwitch, transitions::group_retiring};
+use super::super::leave::Claim;
 use super::super::topology::{
     Environment, PlannedProcess, ProjectFacts, RefusalCache, TopologyFacts, TopologyPlan,
     plan_topology,
@@ -675,8 +676,11 @@ impl Server {
             return Ok(());
         }
         match self.merge_switch(into, outputs) {
-            GroupSwitch::MakeBeforeBreak => Ok(()),
-            GroupSwitch::BreakBeforeMake => self.release_displaced(into, outputs),
+            // The owed launch does the rest (`launch_group`).
+            GroupSwitch::MakeBeforeBreak | GroupSwitch::Apart => Ok(()),
+            GroupSwitch::BreakBeforeMake => {
+                self.release_displaced(into, outputs, Some(Claim::NoRoom))
+            }
         }
     }
 }

@@ -41,32 +41,8 @@ impl Fixture {
         }
     }
     #[cfg(target_os = "linux")]
-    fn current(&self, pid: u32) -> Current {
-        Current::synthetic(&self.store, &self.directory, pid)
-    }
-    #[cfg(target_os = "linux")]
     fn initial(&self) -> Epoch {
-        bootstrap_with(&self.store, &self.directory, |prior| {
-            assert!(prior.is_none());
-            Ok(self.current(100))
-        })
-        .unwrap()
-    }
-    #[cfg(target_os = "linux")]
-    fn dirty(&self) -> Value {
-        let mut next = self.clean.clone();
-        next["runtime_active"] = json!(true);
-        next["revision"] = json!(15);
-        next
-    }
-    #[cfg(target_os = "linux")]
-    fn save(&self, doc: &Value) {
-        assert!(matches!(
-            self.store
-                .replace(&serde_json::to_vec(doc).unwrap())
-                .unwrap(),
-            Durability::Durable
-        ));
+        synthetic_bootstrap(&self.store, &self.directory, 100)
     }
     #[cfg(target_os = "linux")]
     fn document(&self) -> Value {
@@ -80,266 +56,13 @@ impl Drop for Fixture {
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-fn service_epoch_next_supported_start_recovers_full_envelope_without_manual_proof() {
-    let fixture = Fixture::new();
-    let mut old = fixture.initial();
-    assert!(old.status()["automatic_supported"].as_bool().unwrap());
-    let dirty = fixture.dirty();
-    old.prepare_store(&fixture.store, &dirty).unwrap();
-    fixture.save(&dirty);
-    drop(old); // Model process death after the dirty marker, before retirement.
-    let mut calls = 0;
-    let recovered = bootstrap_with(&fixture.store, &fixture.directory, |prior| {
-        assert_eq!(prior, Some(100));
-        calls += 1;
-        let mut current = fixture.current(200);
-        // Only the fresh systemd apply helper and its current descendants may
-        // accompany the new manager. These are synthetic identities, not proof.
-        current.unit.insert("ControlPID".into(), "201".into());
-        current.members.insert(201, (50, 201));
-        current.members.insert(202, (201, 202));
-        Ok(current)
-    })
-    .unwrap();
-    assert_eq!(
-        calls, 2,
-        "live identity/scope must be refreshed before replacing Store"
-    );
-    let mut expected = dirty;
-    expected["runtime_active"] = json!(false);
-    expected["revision"] = json!(16);
-    assert_eq!(
-        fixture.document(),
-        expected,
-        "desired/confirmed/previous/enabled/audio/workers/failures stay exact"
-    );
-    assert_eq!(recovered.record["owner"]["manager"]["pid"], 200);
-    assert_eq!(recovered.status()["previous_scope_extinct"], true);
-    assert!(
-        recovered.status()["previous_clean_ack"].is_null(),
-        "scope extinction never invents the lost cleanup ACK"
-    );
-    assert!(fixture.store.read_service_epoch().unwrap().is_some());
-}
-
-// Without the change an unfenced manager reports the legacy policy even
-// when service-epoch recovery succeeds under the attested unit contract.
-#[cfg(target_os = "linux")]
-#[test]
-fn undelegated_service_recovers_dirty_store_with_a_proven_extinct_prior_epoch() {
-    let fixture = Fixture::new();
-    let mut old = Epoch::test_undelegated_bootstrap(&fixture.store, &fixture.directory).unwrap();
-    assert!(!old.delegated());
-    assert_eq!(old.status()["automatic_supported"], true);
-    let dirty = fixture.dirty();
-    old.prepare_store(&fixture.store, &dirty).unwrap();
-    fixture.save(&dirty);
-
-    let mut calls = 0;
-    let recovered = bootstrap_with(&fixture.store, &fixture.directory, |prior| {
-        assert_eq!(prior, Some(100));
-        calls += 1;
-        Ok(Current::synthetic_undelegated(
-            &fixture.store,
-            &fixture.directory,
-            200,
-        ))
-    })
-    .unwrap();
-    assert_eq!(calls, 2);
-    assert!(!recovered.delegated());
-    assert!(recovered.recovered_previous());
-    let mut expected = dirty;
-    expected["runtime_active"] = json!(false);
-    expected["revision"] = json!(16);
-    assert_eq!(fixture.document(), expected);
-    let fence = crate::manager_runtime::owned_scope::Recovery::default();
-    assert_eq!(fence.status()["policy"], "unsupported");
-
-    // Recovery left an exact startup replay checkpoint, even though the
-    // runtime marker is clean. Losing attestation still refuses startup.
-    let store_before = fixture.store.read().unwrap();
-    let epoch_before = fixture.store.read_service_epoch().unwrap();
-    let error = bootstrap_with(&fixture.store, &fixture.directory, |_| {
-        bail!("lost service attestation")
-    })
-    .err()
-    .unwrap();
-    assert!(format!("{error:#}").contains("requires supported current-service authority"));
-    assert_eq!(fixture.store.read().unwrap(), store_before);
-    assert_eq!(fixture.store.read_service_epoch().unwrap(), epoch_before);
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn service_epoch_adjacent_store_values_cover_both_atomic_crash_windows() {
-    for commit in [false, true] {
-        let fixture = Fixture::new();
-        let mut old = fixture.initial();
-        let dirty = fixture.dirty();
-        old.prepare_store(&fixture.store, &dirty).unwrap();
-        assert!(matches_store(&old.record, &fixture.clean));
-        assert!(matches_store(&old.record, &dirty));
-        if commit {
-            fixture.save(&dirty);
-        }
-        drop(old);
-        let next = bootstrap_with(&fixture.store, &fixture.directory, |_| {
-            Ok(fixture.current(200))
-        })
-        .unwrap();
-        assert_eq!(next.status()["previous_scope_extinct"], commit);
-        assert_eq!(fixture.document()["runtime_active"], false);
-        assert_eq!(fixture.document()["revision"], if commit { 16 } else { 14 });
-    }
-    // A later Store update that never committed still covers its preceding dirty
-    // value. Replaying a non-adjacent or manually edited document is refused.
-    let fixture = Fixture::new();
-    let mut old = fixture.initial();
-    let dirty = fixture.dirty();
-    old.prepare_store(&fixture.store, &dirty).unwrap();
-    fixture.save(&dirty);
-    let mut next = dirty.clone();
-    next["revision"] = json!(16);
-    next["failures"] = json!({});
-    old.prepare_store(&fixture.store, &next).unwrap();
-    drop(old);
-    bootstrap_with(&fixture.store, &fixture.directory, |_| {
-        Ok(fixture.current(200))
-    })
-    .unwrap();
-    assert_eq!(fixture.document()["failures"], dirty["failures"]);
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn service_epoch_missing_changed_unconfirmed_or_populated_authority_never_mutates_store() {
-    for case in [
-        "missing",
-        "malformed",
-        "other-version",
-        "unsupported-current-service",
-        "unsupported",
-        "missing-owner-field",
-        "wrong-boot",
-        "same-invocation",
-        "host-reused",
-        "manager-live-or-reused",
-        "changed-config",
-        "store-lock-changed",
-        "extra-old-member",
-        "extra-new-member",
-        "new-manager-missing",
-        "old-group-missing",
-        "changed-second-observation",
-        "document-mismatch",
-    ] {
-        let fixture = Fixture::new();
-        let mut epoch = fixture.initial();
-        let dirty = fixture.dirty();
-        epoch.prepare_store(&fixture.store, &dirty).unwrap();
-        fixture.save(&dirty);
-        let mut record = epoch.record;
-        match case {
-            "other-version" => record["version"] = json!(SCHEMA + 1),
-            "unsupported" => record["coverage"] = json!("unsupported-backend-or-shared"),
-            "missing-owner-field" => {
-                record["owner"].as_object_mut().unwrap().remove("host");
-            }
-            "wrong-boot" => record["owner"]["boot"] = json!("another-boot"),
-            "same-invocation" => record["owner"]["invocation"] = json!(format!("{:032x}", 200)),
-            "host-reused" => record["owner"]["host"]["starttime"] = json!(49),
-            // An installed file changing is an update (decision `packaging/dead-epoch-file-change-not-recovery`); a
-            // different unit policy is still a different service.
-            "changed-config" => record["owner"]["policy"]["Restart"] = json!("on-failure"),
-            "store-lock-changed" => record["owner"]["store"] = json!([7, 7, 7, 7]),
-            "document-mismatch" => record["stores"] = json!([fixture.clean]),
-            "old-group-missing" => {
-                record["owner"].as_object_mut().unwrap().remove("group");
-            }
-            _ => {}
-        }
-        fixture
-            .store
-            .replace_service_epoch(&serde_json::to_vec(&record).unwrap())
-            .unwrap();
-        if case == "missing" {
-            fs::remove_file(fixture.directory.join("service-epoch.json")).unwrap();
-        }
-        if case == "malformed" {
-            fixture.store.replace_service_epoch(b"{").unwrap();
-        }
-        let before = fixture.store.read().unwrap().unwrap();
-        let epoch_before = fixture.store.read_service_epoch().unwrap();
-        let mut calls = 0;
-        let result = bootstrap_with(&fixture.store, &fixture.directory, |_| {
-            if case == "unsupported-current-service" {
-                bail!("unconfirmed service authority");
-            }
-            calls += 1;
-            let mut current = fixture.current(200);
-            match case {
-                "manager-live-or-reused" => current.prior_pid_absent = false,
-                "extra-old-member" => {
-                    current.members.insert(101, (100, 101));
-                }
-                "extra-new-member" => {
-                    current.members.insert(201, (200, 201));
-                }
-                "new-manager-missing" => {
-                    current.members.remove(&200);
-                }
-                "changed-second-observation" if calls == 2 => {
-                    current.owner["invocation"] = json!(format!("{:032x}", 201))
-                }
-                _ => {}
-            }
-            Ok(current)
-        });
-        let error = result
-            .err()
-            .unwrap_or_else(|| panic!("{case}: recovery must refuse"));
-        assert_eq!(fixture.store.read().unwrap().unwrap(), before, "{case}");
-        let suffix = match case {
-            "malformed" => Some("unknown".to_owned()),
-            "other-version" => Some((SCHEMA + 1).to_string()),
-            _ => None,
-        };
-        if let Some(suffix) = suffix {
-            assert!(
-                format!("{error:#}").contains("no durable service epoch"),
-                "{error:#}"
-            );
-            assert_eq!(fixture.store.read_service_epoch().unwrap(), None);
-            assert_eq!(
-                fs::read(
-                    fixture
-                        .directory
-                        .join(format!("service-epoch.json.old-v{suffix}"))
-                )
-                .unwrap(),
-                epoch_before.unwrap(),
-                "{case}: the original epoch is set aside"
-            );
-        } else {
-            assert_eq!(
-                fixture.store.read_service_epoch().unwrap(),
-                epoch_before,
-                "{case}: refusal preserves evidence"
-            );
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
 fn contained(admission: Admission) -> bool {
     matches!(admission, Admission::Contained(_))
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn service_epoch_unsupported_admission_is_durably_invalidated_before_launch_and_never_reenabled() {
+fn service_epoch_unsupported_admission_ends_coverage_for_good() {
     // Decision `shared/epoch-covers-video`: Scene and Video inside the service scope are covered;
     // everything else ends coverage with a kebab-case code.
     for (independent, kind, code) in [
@@ -368,19 +91,13 @@ fn service_epoch_unsupported_admission_is_durably_invalidated_before_launch_and_
         ] {
             assert!(matches!(
                 epoch
-                    .admit_class(&fixture.store, true, Some(admitted))
-                    .unwrap(),
+                    .admit_class(true, Some(admitted)),
                 Admission::Contained(kind) if kind == admitted
             ));
         }
         assert!(epoch.execstop_coverage().is_ok());
-        assert!(!contained(
-            epoch
-                .admit_class(&fixture.store, independent, kind)
-                .unwrap()
-        ));
-        let persisted: Value =
-            serde_json::from_slice(&fixture.store.read_service_epoch().unwrap().unwrap()).unwrap();
+        assert!(!contained(epoch.admit_class(independent, kind)));
+        let persisted = epoch.status();
         assert_eq!(persisted["coverage"], code);
         assert!(persisted["unsupported_reason"].as_str().is_some());
         assert_eq!(epoch.status()["coverage"], code);
@@ -393,73 +110,10 @@ fn service_epoch_unsupported_admission_is_durably_invalidated_before_launch_and_
             "{refusal}"
         );
         assert!(!contained(
-            epoch
-                .admit_class(&fixture.store, true, Some(wlr_content::ProjectKind::Scene))
-                .unwrap()
+            epoch.admit_class(true, Some(wlr_content::ProjectKind::Scene))
         ));
         assert_eq!(fixture.document(), fixture.clean);
     }
-    let fixture = Fixture::new();
-    let mut epoch = fixture.initial();
-    let before = fixture.store.read().unwrap().unwrap();
-    fixture.store.fail_next_directory_sync();
-    assert!(
-        epoch
-            .admit_class(&fixture.store, true, Some(wlr_content::ProjectKind::Web))
-            .is_err()
-    );
-    assert!(
-        epoch
-            .admit_class(&fixture.store, true, Some(wlr_content::ProjectKind::Scene))
-            .is_err()
-    );
-    assert!(
-        epoch
-            .prepare_store(&fixture.store, &fixture.dirty())
-            .is_err()
-    );
-    assert_eq!(fixture.store.read().unwrap().unwrap(), before);
-    assert_eq!(epoch.status()["durability_unknown"], true);
-    assert!(
-        format!("{:#}", epoch.execstop_coverage().unwrap_err())
-            .contains(": service-epoch-durability-unknown: ")
-    );
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn service_epoch_metadata_publication_failure_cannot_publish_new_intent() {
-    let fixture = Fixture::new();
-    let mut epoch = fixture.initial();
-    let before = fixture.store.read().unwrap().unwrap();
-    fixture.store.fail_next_directory_sync();
-    assert!(
-        epoch
-            .prepare_store(&fixture.store, &fixture.dirty())
-            .is_err()
-    );
-    assert_eq!(fixture.store.read().unwrap().unwrap(), before);
-    assert!(
-        epoch
-            .admit_class(&fixture.store, true, Some(wlr_content::ProjectKind::Scene))
-            .is_err()
-    );
-    // Unsupported clean startup must replace a stale eligible epoch, even if
-    // the next requested project happens to be Scene.
-    let mut unsupported = bootstrap_with(&fixture.store, &fixture.directory, |_| {
-        bail!("not supported user service")
-    })
-    .unwrap();
-    assert!(!contained(
-        unsupported
-            .admit_class(&fixture.store, true, Some(wlr_content::ProjectKind::Scene))
-            .unwrap()
-    ));
-    assert_eq!(unsupported.status()["automatic_supported"], false);
-    assert!(
-        format!("{:#}", unsupported.execstop_coverage().unwrap_err())
-            .contains(": unsupported-service: ")
-    );
 }
 
 #[test]
@@ -537,7 +191,7 @@ fn service_epoch_shared_typed_admission_and_mixed_unknown_refusal() {
         let mut epoch = fixture.initial();
         let mut config = shared_epoch_config(&fixture);
         if case == "nondelegated" {
-            epoch.record["owner"]["policy"]["Delegate"] = json!("no");
+            epoch.owner.as_mut().unwrap()["policy"]["Delegate"] = json!("no");
         }
         if case == "mixed" {
             let mut extra = config["assignments"][0].clone();
@@ -550,7 +204,7 @@ fn service_epoch_shared_typed_admission_and_mixed_unknown_refusal() {
         let parsed = RuntimeConfig::parse_plan(&serde_json::to_vec(&config).unwrap()).unwrap();
         let owner = &parsed.assignments()[0];
         let message = json!({"config":config,"shared_group":if case == "wrong-group" {"other"} else {"desk"}});
-        let result = epoch.admit(&fixture.store, owner, &message, case != "missing-fence");
+        let result = epoch.admit(owner, &message, case != "missing-fence");
         if case == "shared" {
             assert!(matches!(
                 result.unwrap(),
@@ -562,9 +216,7 @@ fn service_epoch_shared_typed_admission_and_mixed_unknown_refusal() {
                 "{case} must never admit"
             );
             if case != "unknown" {
-                let persisted: Value =
-                    serde_json::from_slice(&fixture.store.read_service_epoch().unwrap().unwrap())
-                        .unwrap();
+                let persisted = epoch.status();
                 assert_ne!(
                     persisted["coverage"], COVERAGE,
                     "{case} permanently invalidates before launch"
@@ -597,12 +249,11 @@ fn service_epoch_video_group_is_contained_and_binds_the_video_dispatch() {
     let message = json!({"config":config,"shared_group":"desk"});
     assert!(matches!(
         epoch
-            .admit(&fixture.store, &parsed.assignments()[0], &message, true)
+            .admit(&parsed.assignments()[0], &message, true)
             .unwrap(),
         Admission::Contained(wlr_content::ProjectKind::Video)
     ));
-    let persisted: Value =
-        serde_json::from_slice(&fixture.store.read_service_epoch().unwrap().unwrap()).unwrap();
+    let persisted = epoch.status();
     assert_eq!(persisted["coverage"], COVERAGE);
     assert!(epoch.execstop_coverage().is_ok());
 
@@ -654,7 +305,7 @@ fn service_epoch_web_group_is_admitted_as_web_and_keeps_coverage() {
         let fixture = Fixture::new();
         let mut epoch = fixture.initial();
         if case == "nondelegated" {
-            epoch.record["owner"]["policy"]["Delegate"] = json!("no");
+            epoch.owner.as_mut().unwrap()["policy"]["Delegate"] = json!("no");
         }
         let mut config = shared_epoch_config(&fixture);
         let source = fixture.directory.join("web");
@@ -676,15 +327,9 @@ fn service_epoch_web_group_is_admitted_as_web_and_keeps_coverage() {
         };
         let message = json!({"config":config,"shared_group":group});
         let admission = epoch
-            .admit(
-                &fixture.store,
-                &parsed.assignments()[0],
-                &message,
-                case != "unscoped",
-            )
+            .admit(&parsed.assignments()[0], &message, case != "unscoped")
             .unwrap();
-        let persisted: Value =
-            serde_json::from_slice(&fixture.store.read_service_epoch().unwrap().unwrap()).unwrap();
+        let persisted = epoch.status();
         if case == "web" {
             assert!(matches!(admission, Admission::Web), "{case}");
             assert_eq!(persisted["coverage"], COVERAGE);
@@ -701,94 +346,12 @@ fn service_epoch_web_group_is_admitted_as_web_and_keeps_coverage() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn service_epoch_shared_dirty_retains_full_envelope_and_partial_stop_intent() {
-    for enabled in [json!(["A", "B"]), json!(["A"]), json!([])] {
-        let fixture = Fixture::new();
-        let mut desired = shared_epoch_config(&fixture);
-        desired.as_object_mut().unwrap().remove("groups");
-        let mut old = fixture.initial();
-        let mut dirty = fixture.dirty();
-        dirty["desired"] = desired.clone();
-        dirty["enabled"] = enabled;
-        old.prepare_store(&fixture.store, &dirty).unwrap();
-        fixture.save(&dirty);
-        let recovered = bootstrap_with(&fixture.store, &fixture.directory, |_| {
-            Ok(fixture.current(200))
-        })
-        .unwrap();
-        let mut expected = dirty.clone();
-        expected["runtime_active"] = json!(false);
-        expected["revision"] = json!(16);
-        assert_eq!(fixture.document(), expected);
-        assert!(recovered.recovered_previous());
-        assert_eq!(
-            matches!(
-                startup_decision(&expected, &desired, StartupOrigin::Recovered),
-                StartupApply::Ordinary
-            ),
-            dirty["enabled"] == json!(["A", "B"])
-        );
-        assert!(
-            matches!(
-                startup_decision(
-                    &expected,
-                    &fixture.clean["desired"],
-                    StartupOrigin::Recovered
-                ),
-                StartupApply::Hold
-            ),
-            "stale disk config cannot overwrite saved intent"
-        );
-        assert_eq!(recovered.status()["previous_clean_ack"], Value::Null);
-    }
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn service_epoch_older_coverage_and_same_kernel_scope_never_retire_dirty_store() {
-    for case in [
-        "old-schema",
-        "old-coverage",
-        "same-kernel-scope",
-        "same-owner",
-    ] {
-        let fixture = Fixture::new();
-        let mut epoch = fixture.initial();
-        let dirty = fixture.dirty();
-        epoch.prepare_store(&fixture.store, &dirty).unwrap();
-        fixture.save(&dirty);
-        match case {
-            "old-schema" => epoch.record["version"] = json!(1),
-            "old-coverage" => epoch.record["coverage"] = json!("actual-scene-service-contained-v1"),
-            "same-kernel-scope" => {
-                epoch.record["owner"]["group"] = fixture.current(200).owner["group"].clone()
-            }
-            "same-owner" => epoch.record["owner"] = fixture.current(200).owner,
-            _ => unreachable!(),
-        }
-        fixture
-            .store
-            .replace_service_epoch(&serde_json::to_vec(&epoch.record).unwrap())
-            .unwrap();
-        let before = fixture.store.read().unwrap();
-        assert!(
-            bootstrap_with(&fixture.store, &fixture.directory, |_| Ok(
-                fixture.current(200)
-            ))
-            .is_err(),
-            "{case}"
-        );
-        assert_eq!(fixture.store.read().unwrap(), before, "{case}");
-    }
-}
-
-#[cfg(target_os = "linux")]
-#[test]
 fn service_epoch_web_requires_delegated_typed_dispatch_or_invalidates_before_legacy_launch() {
     for delegated in [false, true] {
         let fixture = Fixture::new();
         let mut epoch = fixture.initial();
-        epoch.record["owner"]["policy"]["Delegate"] = json!(if delegated { "yes" } else { "no" });
+        epoch.owner.as_mut().unwrap()["policy"]["Delegate"] =
+            json!(if delegated { "yes" } else { "no" });
         let source = fixture.directory.join("web");
         fs::create_dir(&source).unwrap();
         fs::write(
@@ -800,24 +363,14 @@ fn service_epoch_web_requires_delegated_typed_dispatch_or_invalidates_before_leg
         let config = json!({"version":11,"assignments":[{"output":"Web","project":source}]});
         let parsed = RuntimeConfig::parse(&serde_json::to_vec(&config).unwrap()).unwrap();
         let admission = epoch
-            .admit(
-                &fixture.store,
-                &parsed.assignments()[0],
-                &json!({"config":config}),
-                false,
-            )
+            .admit(&parsed.assignments()[0], &json!({"config":config}), false)
             .unwrap();
         assert_eq!(matches!(admission, Admission::Web), delegated);
-        let persisted: Value =
-            serde_json::from_slice(&fixture.store.read_service_epoch().unwrap().unwrap()).unwrap();
+        let persisted = epoch.status();
         assert_eq!(persisted["coverage"] == COVERAGE, delegated);
         if !delegated {
             assert!(
-                !contained(
-                    epoch
-                        .admit_class(&fixture.store, true, Some(wlr_content::ProjectKind::Scene))
-                        .unwrap()
-                ),
+                !contained(epoch.admit_class(true, Some(wlr_content::ProjectKind::Scene))),
                 "later Scene cannot erase the escaping Web history"
             );
         }
@@ -921,31 +474,6 @@ fn service_epoch_systemctl_omitted_and_explicit_empty_optional_hooks_are_equival
     }
 }
 
-/// The service crashed before an update that changed how its unit reports the
-/// start: the wallpapers come back all the same.
-#[cfg(target_os = "linux")]
-#[test]
-fn service_epoch_survives_another_type_of_the_unit() {
-    let fixture = Fixture::new();
-    let mut epoch = fixture.initial();
-    let dirty = fixture.dirty();
-    epoch.prepare_store(&fixture.store, &dirty).unwrap();
-    fixture.save(&dirty);
-    let mut record = epoch.record;
-    record["owner"]["policy"]["Type"] = json!("exec");
-    fixture
-        .store
-        .replace_service_epoch(&serde_json::to_vec(&record).unwrap())
-        .unwrap();
-    let next = bootstrap_with(&fixture.store, &fixture.directory, |_| {
-        let mut current = fixture.current(200);
-        current.owner["policy"]["Type"] = json!("notify");
-        Ok(current)
-    })
-    .unwrap();
-    assert_eq!(next.status()["previous_scope_extinct"], true);
-}
-
 // Fedora ships `service.d/10-timeout-abort.conf` for every service; the unit
 // was refused for having any drop-in, and the installation failed there.
 #[cfg(target_os = "linux")]
@@ -976,61 +504,18 @@ fn service_epoch_admits_drop_ins_and_refuses_what_they_change() {
     }
 }
 
-// The old dirty-start error omitted the recovery hint for this failed probe.
-// On a clean start the same probe must still write an unsupported epoch.
-#[cfg(target_os = "linux")]
-#[test]
-fn service_epoch_failed_probe_adds_recovery_hint_only_for_dirty_start() {
-    let fixture = Fixture::new();
-    let probe = |_| -> Result<Current> { bail!("current-service probe failed") };
-    bootstrap_with(&fixture.store, &fixture.directory, probe).unwrap();
-    let saved: Value =
-        serde_json::from_slice(&fixture.store.read_service_epoch().unwrap().unwrap()).unwrap();
-    assert_eq!(saved["coverage"], "unsupported-service");
-    assert_eq!(saved["unsupported_reason"], "current-service probe failed");
-
-    fixture.store.fail_next_directory_sync();
-    let error = bootstrap_with(&fixture.store, &fixture.directory, probe)
-        .err()
-        .unwrap();
-    let message = format!("{error:#}");
-    let store_path = fixture.directory.join(BOOT_STORE_FILE);
-    assert!(
-        message.contains("service epoch durability is unconfirmed"),
-        "{message}"
-    );
-    assert!(!message.contains("reboot"), "{message}");
-    assert!(
-        !message.contains(store_path.to_string_lossy().as_ref()),
-        "{message}"
-    );
-
-    fixture.save(&fixture.dirty());
-    let error = bootstrap_with(&fixture.store, &fixture.directory, probe)
-        .err()
-        .unwrap();
-    let message = format!("{error:#}");
-    assert!(message.contains("reboot"), "{message}");
-    assert!(
-        message.contains(store_path.to_string_lossy().as_ref()),
-        "{message}"
-    );
-}
-
 // With both authorities unavailable, the old manager reported the legacy
 // fence policy alongside the unsupported service epoch.
 #[cfg(target_os = "linux")]
 #[test]
-fn service_epoch_systemctl_unsupported_probe_reason_is_bounded_durable_and_observable() {
-    let fixture = Fixture::new();
+fn service_epoch_systemctl_unsupported_probe_reason_is_bounded_and_observable() {
     let long_reason = format!("missing service ExecStart: {}", "x".repeat(4096));
-    let epoch = bootstrap_with(&fixture.store, &fixture.directory, |_| {
-        Err(anyhow::anyhow!(long_reason.clone()).context("actual current service probe failed"))
-    })
-    .unwrap();
+    let (epoch, scope) = attested(Err(
+        anyhow::anyhow!(long_reason).context("actual current service probe failed")
+    ));
+    assert!(scope.is_none());
     assert_eq!(epoch.status()["automatic_supported"], false);
-    let fence = crate::manager_runtime::owned_scope::Recovery::default();
-    assert_eq!(fence.status()["policy"], "unsupported");
+    assert_eq!(epoch.status()["coverage"], "unsupported-service");
     let reason = epoch.status()["unsupported_reason"]
         .as_str()
         .unwrap()
@@ -1040,42 +525,8 @@ fn service_epoch_systemctl_unsupported_probe_reason_is_bounded_durable_and_obser
         reason.len() == 2048 && reason.ends_with('…'),
         "probe diagnostics use the existing bounded error contract"
     );
-    let saved: Value =
-        serde_json::from_slice(&fixture.store.read_service_epoch().unwrap().unwrap()).unwrap();
-    assert_eq!(saved["unsupported_reason"], reason);
-    assert_eq!(saved["coverage"], "unsupported-service");
-    assert!(saved["owner"].is_null());
-    assert_eq!(
-        fixture.document(),
-        fixture.clean,
-        "probe diagnostics do not rewrite desired intent"
-    );
-    // A clean unsupported start must not leave evidence authorizing the
-    // following dirty start, even when that start can attest its own unit.
-    let dirty = fixture.dirty();
-    fixture.save(&dirty);
-    let store_before = fixture.store.read().unwrap();
-    let epoch_before = fixture.store.read_service_epoch().unwrap();
-    for probe_succeeds in [false, true] {
-        let refused = bootstrap_with(&fixture.store, &fixture.directory, |_| {
-            if probe_succeeds {
-                Ok(fixture.current(100))
-            } else {
-                bail!("current-service probe failed again");
-            }
-        });
-        assert!(refused.is_err());
-        assert_eq!(fixture.store.read().unwrap(), store_before);
-        assert_eq!(fixture.store.read_service_epoch().unwrap(), epoch_before);
-    }
-    fixture.save(&fixture.clean);
-    let supported = bootstrap_with(&fixture.store, &fixture.directory, |_| {
-        Ok(fixture.current(100))
-    })
-    .unwrap();
     assert!(
-        supported.status()["unsupported_reason"].is_null(),
-        "qualified current service has no stale blocker"
+        format!("{:#}", epoch.execstop_coverage().unwrap_err()).contains(": unsupported-service: ")
     );
 }
 
@@ -1129,34 +580,18 @@ fn service_epoch_launcher_requires_protected_owned_file() {
 /// The topology plan's Shared process bootstraps only the enabled output.
 #[cfg(target_os = "linux")]
 #[test]
-fn service_epoch_mixed_enabled_replay_is_exact_once_and_projects_only_surviving_tickets() {
+fn saved_enabled_subset_of_a_group_projects_only_its_members() {
     let fixture = Fixture::new();
     let plan_document = shared_epoch_config(&fixture);
     let mut desired = plan_document.clone();
     desired.as_object_mut().unwrap().remove("groups");
-    let mut epoch = fixture.initial();
-    let mut dirty = fixture.dirty();
-    dirty["desired"] = desired.clone();
-    dirty["enabled"] = json!(["A"]);
-    epoch.prepare_store(&fixture.store, &dirty).unwrap();
-    fixture.save(&dirty);
-    let mut recovered = bootstrap_with(&fixture.store, &fixture.directory, |_| {
-        Ok(fixture.current(200))
-    })
-    .unwrap();
-    let saved = fixture.document();
-    let StartupApply::Subset(enabled) = recovered.consume_startup_apply(Some(&saved), &desired)
-    else {
-        panic!("exact recovered Shared members must replay their enabled subset");
+    let mut saved = fixture.clean.clone();
+    saved["desired"] = desired.clone();
+    saved["enabled"] = json!(["A"]);
+    let StartupApply::Subset(enabled) = saved_intent_decision(Some(&saved), &desired) else {
+        panic!("the enabled subset of a group starts");
     };
     assert_eq!(enabled, BTreeSet::from(["A".to_owned()]));
-    assert!(
-        matches!(
-            recovered.consume_startup_apply(Some(&saved), &desired),
-            StartupApply::Hold
-        ),
-        "same startup authority is consumed exactly once"
-    );
     // Groups are the topology plan's, built the way the plan builds them.
     let shared = Config::parse_shared_v2(&serde_json::to_vec(&plan_document).unwrap()).unwrap();
     let plan = shared.plan().unwrap();
@@ -1221,39 +656,6 @@ fn service_epoch_mixed_enabled_replay_is_exact_once_and_projects_only_surviving_
             .is_err(),
         "disabled output cannot return through desktop notifications"
     );
-    assert_eq!(saved["desired"], desired);
-    assert_eq!(saved["enabled"], json!(["A"]));
-    for case in [
-        "stale",
-        "partial-request",
-        "unknown",
-        "prefix",
-        "duplicate",
-        "malformed",
-        "empty",
-    ] {
-        let mut store = saved.clone();
-        let mut requested = desired.clone();
-        match case {
-            "stale" => requested["assignments"][0]["fps"] = json!(12),
-            "partial-request" => {
-                requested["assignments"].as_array_mut().unwrap().pop();
-            }
-            "unknown" => store["enabled"] = json!(["unknown"]),
-            "prefix" => store["enabled"] = json!(["A-extra"]),
-            "duplicate" => store["enabled"] = json!(["A", "A"]),
-            "malformed" => store["enabled"] = json!([1]),
-            "empty" => store["enabled"] = json!([]),
-            _ => unreachable!(),
-        }
-        assert!(
-            matches!(
-                startup_decision(&store, &requested, StartupOrigin::Recovered),
-                StartupApply::Hold
-            ),
-            "{case}"
-        );
-    }
     for bad in [
         json!([]),
         json!([{"output":"A-extra","request":91,"connection":1}]),
@@ -1304,51 +706,6 @@ fn service_epoch_mixed_enabled_replay_is_exact_once_and_projects_only_surviving_
         )
         .is_err()
     );
-    // Mutable adjacent-publication history cannot replace the bootstrap intent.
-    let mut fresh = bootstrap_with(&fixture.store, &fixture.directory, |_| {
-        Ok(fixture.current(300))
-    })
-    .unwrap();
-    assert!(
-        fresh.recovered_previous(),
-        "crash at the clean recovery checkpoint retains exact replay authority after fresh scope proof"
-    );
-    let frozen = fixture.document();
-    assert_eq!(frozen["desired"], saved["desired"]);
-    assert_eq!(frozen["enabled"], saved["enabled"]);
-    let mut changed = frozen.clone();
-    changed["revision"] = json!(999);
-    fresh.prepare_store(&fixture.store, &changed).unwrap();
-    assert!(matches!(
-        fresh.consume_startup_apply(Some(&changed), &desired),
-        StartupApply::Hold
-    ));
-    assert_eq!(
-        fixture.document(),
-        frozen,
-        "classification/projection does not publish or resurrect anything"
-    );
-    let blocked = Fixture::new();
-    let mut old = blocked.initial();
-    let mut dirty = blocked.dirty();
-    let mut desired = shared_epoch_config(&blocked);
-    desired.as_object_mut().unwrap().remove("groups");
-    dirty["desired"] = desired;
-    dirty["enabled"] = json!(["A"]);
-    old.prepare_store(&blocked.store, &dirty).unwrap();
-    blocked.save(&dirty);
-    blocked.store.fail_next_directory_sync();
-    assert!(
-        bootstrap_with(&blocked.store, &blocked.directory, |_| Ok(
-            blocked.current(200)
-        ))
-        .is_err()
-    );
-    assert_eq!(
-        blocked.document(),
-        dirty,
-        "uncertain replay reservation cannot clear runtime ownership"
-    );
 }
 
 /// Decision `manager/startup-replay-skips-user-stopped`: a startup replay on a clean start against this boot's Store.
@@ -1382,6 +739,8 @@ fn clean_startup_replay_keeps_saved_stops_of_an_unchanged_desired_state() {
     let mut invalid = stopped.clone();
     invalid["enabled"] = json!(["unknown"]);
     assert_eq!(decide(&invalid, &desired), "ordinary");
+    invalid["enabled"] = json!("Scene-B");
+    assert_eq!(decide(&invalid, &desired), "ordinary");
     // Only per-output assignments are stored for outputs that share a process.
     let mut shared = shared_epoch_config(&fixture);
     shared.as_object_mut().unwrap().remove("groups");
@@ -1393,78 +752,6 @@ fn clean_startup_replay_keeps_saved_stops_of_an_unchanged_desired_state() {
     assert_eq!(decide(&saved, &shared), "hold");
     saved["enabled"] = json!(["A", "B"]);
     assert_eq!(decide(&saved, &shared), "ordinary");
-}
-
-/// Decisions `manager/startup-replay-skips-user-stopped` and `manager/serve-starts-saved-intent`.
-#[test]
-fn startup_decision_origins_differ_only_on_an_unproven_store() {
-    let fixture = Fixture::new();
-    let desired = &fixture.clean["desired"];
-    let mut changed = desired.clone();
-    changed["assignments"][0]["fps"] = json!(12);
-    let describe = |decision| match decision {
-        StartupApply::Ordinary => "ordinary".to_owned(),
-        StartupApply::Hold => "hold".to_owned(),
-        StartupApply::Subset(enabled) => enabled.into_iter().collect::<Vec<_>>().join(","),
-    };
-    for (case, enabled, requested, expected_recovered, expected_clean) in [
-        (
-            "all enabled",
-            json!(["Scene-A", "Scene-B"]),
-            desired,
-            "ordinary",
-            "ordinary",
-        ),
-        (
-            "subset enabled",
-            json!(["Scene-B"]),
-            desired,
-            "Scene-B",
-            "Scene-B",
-        ),
-        ("none enabled", json!([]), desired, "hold", "hold"),
-        (
-            "changed desired",
-            json!(["Scene-A", "Scene-B"]),
-            &changed,
-            "hold",
-            "ordinary",
-        ),
-        (
-            "unknown output",
-            json!(["unknown"]),
-            desired,
-            "hold",
-            "ordinary",
-        ),
-        (
-            "enabled is not an array",
-            json!("Scene-B"),
-            desired,
-            "hold",
-            "ordinary",
-        ),
-    ] {
-        let mut saved = fixture.clean.clone();
-        saved["enabled"] = enabled;
-        let recovered = describe(startup_decision(
-            &saved,
-            requested,
-            StartupOrigin::Recovered,
-        ));
-        let clean = describe(startup_decision(&saved, requested, StartupOrigin::Clean));
-        assert_eq!(recovered, expected_recovered, "{case}, recovered start");
-        assert_eq!(clean, expected_clean, "{case}, clean start");
-        assert_eq!(
-            describe(saved_intent_decision(Some(&saved), requested)),
-            clean,
-            "{case}, clean-start wrapper"
-        );
-    }
-    assert!(matches!(
-        saved_intent_decision(None, desired),
-        StartupApply::Ordinary
-    ));
 }
 
 /// Decision `manager/service-contract-no-execstartpost`: the manager restores its own intent at serve, so the unit
@@ -1497,27 +784,6 @@ fn service_epoch_start_post_must_be_absent() {
     }
 }
 
-/// Decision `manager/serve-starts-saved-intent`: after a crash the manager's own restore starts the saved
-/// independent subset, like a Shared group's, instead of holding it.
-#[test]
-fn recovered_restore_starts_an_independent_enabled_subset() {
-    let fixture = Fixture::new();
-    let desired = fixture.clean["desired"].clone();
-    let mut saved = fixture.clean.clone();
-    saved["enabled"] = json!(["Scene-B"]);
-    match startup_decision(&saved, &desired, StartupOrigin::Recovered) {
-        StartupApply::Subset(enabled) => {
-            assert_eq!(enabled.into_iter().collect::<Vec<_>>(), ["Scene-B"]);
-        }
-        _ => panic!("independent subset must start"),
-    }
-    saved["enabled"] = json!([]);
-    assert!(matches!(
-        startup_decision(&saved, &desired, StartupOrigin::Recovered),
-        StartupApply::Hold
-    ));
-}
-
 #[cfg(target_os = "linux")]
 #[test]
 fn start_after_logout_creates_a_clean_service_epoch() {
@@ -1530,17 +796,6 @@ fn start_after_logout_creates_a_clean_service_epoch() {
     let store = Store::open(&directory).unwrap();
     store.prepare_boot_store().unwrap();
     assert!(store.read().unwrap().is_none());
-    assert!(store.read_service_epoch().unwrap().is_none());
-
-    let epoch = bootstrap_with(&store, &directory, |prior| {
-        assert_eq!(prior, None);
-        Ok(Current::synthetic(&store, &directory, 200))
-    })
-    .unwrap();
-    assert!(!epoch.recovered_previous());
-    assert_eq!(epoch.record["owner"]["manager"]["pid"], 200);
-    assert!(epoch.record["startup_replay_revision"].is_null());
-    assert!(store.read_service_epoch().unwrap().is_some());
 
     write_ample_memory(&fixture.directory);
     let mut server =
@@ -1549,135 +804,7 @@ fn start_after_logout_creates_a_clean_service_epoch() {
     // What to show, the settings file says.
     assert!(server.desired.is_empty() && server.enabled.is_empty());
     assert!(!server.saved_runtime_active);
-    assert!(!server.unclean_owner);
-}
-
-/// Decision `packaging/dead-epoch-file-change-not-recovery`: a package upgrade renamed new files over the engine, the
-/// launcher and the unit while the old manager ran, then the manager died.
-/// The census proves the old epoch extinct, so the dirty Store is closed
-/// clean (nothing is adopted) and the new manager starts from the saved
-/// intent through the clean-start decision, as on a fresh boot.
-#[cfg(target_os = "linux")]
-#[test]
-fn service_epoch_update_in_place_with_an_extinct_epoch_starts_clean_from_intent() {
-    let fixture = Fixture::new();
-    let mut old = fixture.initial();
-    let dirty = fixture.dirty();
-    old.prepare_store(&fixture.store, &dirty).unwrap();
-    fixture.save(&dirty);
-    drop(old);
-    let updated = |pid| {
-        let mut current = fixture.current(pid);
-        current.owner["installed"]["engine"] = json!([7, 23, 101, 11, 0]);
-        current.owner["installed"]["launcher_bytes"] = json!("launcher of the new release");
-        current
-    };
-    let mut calls = 0;
-    let epoch = bootstrap_with(&fixture.store, &fixture.directory, |prior| {
-        assert_eq!(prior, Some(100));
-        calls += 1;
-        Ok(updated(200))
-    })
-    .unwrap();
-    assert_eq!(
-        calls, 2,
-        "the census is refreshed before the Store is closed"
-    );
-    let mut expected = dirty;
-    expected["runtime_active"] = json!(false);
-    expected["revision"] = json!(16);
-    assert_eq!(
-        fixture.document(),
-        expected,
-        "the saved intent (desired, enabled) and facts stay exact; only the runtime marker clears"
-    );
-    assert!(
-        !epoch.recovered_previous(),
-        "nothing is recovered or adopted"
-    );
-    assert_eq!(
-        epoch.status()["previous_updated_in_place"],
-        json!(["engine", "launcher_bytes"])
-    );
-    assert_eq!(epoch.status()["automatic_supported"], true);
-    assert!(epoch.record["startup_replay_revision"].is_null());
-    assert_eq!(epoch.record["owner"]["manager"]["pid"], 200);
-    // The clean-start decision on the closed Store: everything was enabled.
-    assert!(matches!(
-        saved_intent_decision(Some(&fixture.document()), &fixture.clean["desired"]),
-        StartupApply::Ordinary
-    ));
-    // The new epoch is this release's: a later crash recovers ordinarily.
-    let mut epoch = epoch;
-    let dirty = {
-        let mut next = fixture.document();
-        next["runtime_active"] = json!(true);
-        next["revision"] = json!(17);
-        next
-    };
-    epoch.prepare_store(&fixture.store, &dirty).unwrap();
-    fixture.save(&dirty);
-    drop(epoch);
-    let recovered =
-        bootstrap_with(&fixture.store, &fixture.directory, |_| Ok(updated(300))).unwrap();
-    assert!(recovered.recovered_previous());
-    assert!(recovered.status()["previous_updated_in_place"].is_null());
-    assert_eq!(fixture.document()["revision"], 18);
-}
-
-/// Decision `packaging/dead-epoch-file-change-not-recovery`: an update never excuses a live process of the old epoch.
-/// The same census refusals hold, the Store and the epoch evidence stay.
-#[cfg(target_os = "linux")]
-#[test]
-fn service_epoch_update_in_place_with_a_live_old_process_is_refused() {
-    for case in [
-        "manager-live-or-reused",
-        "extra-old-member",
-        "same-kernel-scope",
-    ] {
-        let fixture = Fixture::new();
-        let mut epoch = fixture.initial();
-        let dirty = fixture.dirty();
-        epoch.prepare_store(&fixture.store, &dirty).unwrap();
-        fixture.save(&dirty);
-        if case == "same-kernel-scope" {
-            epoch.record["owner"]["group"] = fixture.current(200).owner["group"].clone();
-            fixture
-                .store
-                .replace_service_epoch(&serde_json::to_vec(&epoch.record).unwrap())
-                .unwrap();
-        }
-        drop(epoch);
-        let before = fixture.store.read().unwrap();
-        let evidence = fixture.store.read_service_epoch().unwrap();
-        let error = bootstrap_with(&fixture.store, &fixture.directory, |_| {
-            let mut current = fixture.current(200);
-            current.owner["installed"]["engine"] = json!([7, 23, 101, 11, 0]);
-            current.owner["installed"]["fragment_bytes"] = json!("unit of the new release");
-            match case {
-                "manager-live-or-reused" => current.prior_pid_absent = false,
-                "extra-old-member" => {
-                    current.members.insert(101, (100, 101));
-                }
-                _ => {}
-            }
-            Ok(current)
-        })
-        .err()
-        .unwrap_or_else(|| panic!("{case}: a live old process must refuse"));
-        let message = format!("{error:#}");
-        assert!(
-            message.contains("engine, fragment_bytes (updated in place)")
-                && message.contains("not proven extinct"),
-            "{case}: {message}"
-        );
-        assert_eq!(fixture.store.read().unwrap(), before, "{case}");
-        assert_eq!(
-            fixture.store.read_service_epoch().unwrap(),
-            evidence,
-            "{case}"
-        );
-    }
+    assert!(server.previous.is_none());
 }
 
 /// Decision `packaging/dead-epoch-file-change-not-recovery`: the Shared ExecStop client is the protected engine file the
@@ -1852,13 +979,12 @@ fn service_epoch_two_generations_of_one_group_stay_covered_and_censused() {
         let message = json!({"config":config,"shared_group":"desk","request":request});
         assert!(matches!(
             epoch
-                .admit(&fixture.store, &parsed.assignments()[0], &message, true)
+                .admit(&parsed.assignments()[0], &message, true)
                 .unwrap(),
             Admission::Contained(wlr_content::ProjectKind::Scene)
         ));
     }
-    let persisted: Value =
-        serde_json::from_slice(&fixture.store.read_service_epoch().unwrap().unwrap()).unwrap();
+    let persisted = epoch.status();
     assert_eq!(persisted["coverage"], COVERAGE);
     assert!(epoch.execstop_coverage().is_ok());
 
@@ -1878,9 +1004,9 @@ fn service_epoch_two_generations_of_one_group_stay_covered_and_censused() {
     }
     let held =
         cgroup::Group::fixture(File::open(&fixture.directory).unwrap(), "service-scope").unwrap();
-    let members = census(&held).unwrap();
+    let members = held.processes(256, 512).unwrap();
     assert!(
-        members.contains_key(&pid),
+        members.contains(&pid),
         "a process in the candidate's scope is a service member"
     );
 }

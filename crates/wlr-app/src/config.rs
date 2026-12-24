@@ -22,8 +22,6 @@ pub(crate) const MAX_BYTES: usize = 1 << 20;
 pub(crate) const STORE_VERSION: u64 = 6;
 pub(crate) const BOOT_STORE_FILE: &str = "manager.json";
 pub(crate) const OUTPUTS_FILE: &str = "outputs.json";
-pub(crate) const SERVICE_EPOCH_FILE: &str = "service-epoch.json";
-pub(crate) const SERVICE_EPOCH_MAX_BYTES: usize = MAX_BYTES * 3;
 pub(crate) const TOPOLOGY_REFUSALS_FILE: &str = "topology-refusals.json";
 
 /// One saved failure of a boot Store with a non-empty diagnostic of at most 4096 bytes.
@@ -1051,10 +1049,10 @@ pub(crate) enum Durability {
 
 /// Distinguishes a missing document from one set aside during loading.
 #[derive(Debug)]
-pub(crate) enum VersionedState {
+pub(crate) enum VersionedState<T> {
     Missing,
     SetAside,
-    Current(Value),
+    Current(T),
 }
 
 /// Context for a failed rename or directory sync while setting aside a state file.
@@ -1166,34 +1164,44 @@ impl Store {
         })
     }
 
-    /// Sets aside a foreign or oversized boot Store before intent seeding and epoch recovery.
+    /// Sets aside a boot Store this release cannot read, before intent seeding.
     pub(crate) fn prepare_boot_store(&self) -> Result<()> {
-        self.read_current_state(BOOT_STORE_FILE, MAX_BYTES, "version", STORE_VERSION)
-            .map(drop)
+        self.read_current_state(
+            BOOT_STORE_FILE,
+            MAX_BYTES,
+            "version",
+            STORE_VERSION,
+            |document| parse_boot_state(&serde_json::to_vec(&document)?).map(drop),
+        )
+        .map(drop)
     }
 
     /// Loads a current state document, or returns `None` if it is missing or set aside.
-    pub(crate) fn read_current_state(
+    pub(crate) fn read_current_state<T>(
         &self,
         name: &str,
         limit: usize,
         version_key: &str,
         current: u64,
-    ) -> Result<Option<Value>> {
-        match self.read_versioned_state(name, limit, version_key, current)? {
-            VersionedState::Current(value) => Ok(Some(value)),
+        decode: impl FnOnce(Value) -> Result<T>,
+    ) -> Result<Option<T>> {
+        match self.read_versioned_state(name, limit, version_key, current, decode)? {
+            VersionedState::Current(state) => Ok(Some(state)),
             VersionedState::Missing | VersionedState::SetAside => Ok(None),
         }
     }
 
-    /// Loads a versioned entry, setting aside oversized or non-current documents.
-    pub(crate) fn read_versioned_state(
+    /// Loads a versioned entry. One that is oversized, of another version or
+    /// refused by `decode` is set aside: a damaged file never keeps the
+    /// service from starting.
+    pub(crate) fn read_versioned_state<T>(
         &self,
         name: &str,
         limit: usize,
         version_key: &str,
         current: u64,
-    ) -> Result<VersionedState> {
+        decode: impl FnOnce(Value) -> Result<T>,
+    ) -> Result<VersionedState<T>> {
         let bytes = match self.read_entry(name, limit) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => return Ok(VersionedState::Missing),
@@ -1206,9 +1214,19 @@ impl Store {
             }
             Err(error) => return Err(error),
         };
-        Ok(self
-            .current_state(&bytes, name, version_key, current)?
-            .map_or(VersionedState::SetAside, VersionedState::Current))
+        let Some(value) = self.current_state(&bytes, name, version_key, current)? else {
+            return Ok(VersionedState::SetAside);
+        };
+        match decode(value) {
+            Ok(state) => Ok(VersionedState::Current(state)),
+            Err(error) => {
+                let backup = self.set_aside(name, &current.to_string())?;
+                eprintln!(
+                    "manager: {name} is damaged ({error:#}): set aside as {backup}, starting with defaults"
+                );
+                Ok(VersionedState::SetAside)
+            }
+        }
     }
 
     /// Parses a state envelope if its version is current. A foreign or unreadable
@@ -1279,11 +1297,6 @@ impl Store {
         self.replace_entry(TOPOLOGY_REFUSALS_FILE, bytes, MAX_BYTES)
     }
 
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn read_service_epoch(&self) -> Result<Option<Vec<u8>>> {
-        self.read_entry(SERVICE_EPOCH_FILE, SERVICE_EPOCH_MAX_BYTES)
-    }
-
     pub(crate) fn service_identity(&self) -> Result<(u64, u64, u64, u64)> {
         check_lock_identity(&self.directory, &self._lock)?;
         let directory = self.directory.metadata()?;
@@ -1313,10 +1326,6 @@ impl Store {
     /// A failed pre-rename write leaves the previously committed bytes untouched.
     pub fn replace(&self, bytes: &[u8]) -> Result<Durability> {
         self.replace_entry(BOOT_STORE_FILE, bytes, MAX_BYTES)
-    }
-
-    pub(crate) fn replace_service_epoch(&self, bytes: &[u8]) -> Result<Durability> {
-        self.replace_entry(SERVICE_EPOCH_FILE, bytes, SERVICE_EPOCH_MAX_BYTES)
     }
 
     fn replace_entry(&self, target: &str, bytes: &[u8], limit: usize) -> Result<Durability> {

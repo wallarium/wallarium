@@ -1189,10 +1189,6 @@ impl Server {
         ticket: Ticket,
         settles_change: bool,
     ) -> Result<()> {
-        ensure!(
-            !self.output_requires_recovery(name),
-            crate::manager::OutputRecoveryRequired
-        );
         let config = self.state.next_config(name, ticket)?;
         if settles_change && self.rejections.owes(name) {
             self.rejections.fallbacks.remove(name);

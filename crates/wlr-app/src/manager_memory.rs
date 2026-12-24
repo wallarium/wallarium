@@ -21,6 +21,7 @@ use std::{
 
 use anyhow::{Context, Result};
 
+use super::output_registry::OutputRegistry;
 use crate::config::{Durability, OUTPUTS_FILE, Store, VersionedState};
 
 /// Where the writer thread replaces the file: the directory's own Store; a test
@@ -166,7 +167,7 @@ const DROP_FLUSH: Duration = Duration::from_millis(500);
 pub(crate) struct Memory {
     /// The saved registry of seen monitors, read at open, until the
     /// manager loads it.
-    saved_outputs: Option<VersionedState>,
+    saved_outputs: Option<VersionedState<OutputRegistry>>,
     shared: Arc<Shared>,
     /// Taken when the directory closes.
     writer: Option<JoinHandle<()>>,
@@ -190,6 +191,7 @@ impl Memory {
             super::output_registry::MAX_FILE_BYTES,
             "version",
             super::output_registry::SCHEMA,
+            OutputRegistry::decode,
         )?;
         let shared = Arc::new(Shared::default());
         let mut sink = sink(store);
@@ -207,7 +209,7 @@ impl Memory {
 
     /// The registry of seen monitors as the directory held it at open;
     /// `None` once taken.
-    pub(crate) fn take_saved_outputs(&mut self) -> Option<VersionedState> {
+    pub(crate) fn take_saved_outputs(&mut self) -> Option<VersionedState<OutputRegistry>> {
         self.saved_outputs.take()
     }
 
