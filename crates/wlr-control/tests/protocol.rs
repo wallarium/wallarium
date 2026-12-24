@@ -2290,7 +2290,11 @@ fn a_change_goes_over_the_wire_as_the_file_spells_it() {
         "wallpapers":[{"wallpaper":"aurora","set":{"volume":30},"properties":{"city":"Казань"}}],
         "power":{"idle_after":"15 min"}
     });
-    let request: Request = serde_json::from_value(wire.clone()).unwrap();
+    // As the service reads it: the whole frame.
+    let frame = json!({"id":7,"request":wire}).to_string();
+    let ClientFrame::Request { id: 7, request } = serde_json::from_str(&frame).unwrap() else {
+        panic!("{frame}");
+    };
     assert_eq!(serde_json::to_value(&request).unwrap(), wire);
     let Request::Change(change) = &request else {
         panic!("{request:?}");
@@ -2305,7 +2309,11 @@ fn a_change_goes_over_the_wire_as_the_file_spells_it() {
         json!({"type":"change","library":{}}),
         json!({"type":"change","monitors":[{"output":"DP-1","set":{}}]}),
     ] {
-        assert!(serde_json::from_value::<Request>(refused).is_err());
+        let frame = json!({"id":7,"request":refused}).to_string();
+        assert!(
+            serde_json::from_str::<ClientFrame>(&frame).is_err(),
+            "{frame}"
+        );
     }
 }
 
