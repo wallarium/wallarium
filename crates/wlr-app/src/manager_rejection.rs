@@ -29,6 +29,7 @@
 //! moves a debt to the output's next process without an intermediate
 //! `failed`. A Shared process ([`Subject::Group`]) is only the
 //! internal key of the runtime: each member settles its own output's debt.
+use super::attempt::AttemptNumber;
 use super::doubt::Holder;
 use super::*;
 use crate::manager_runtime::group_edit::Desired;
@@ -134,6 +135,9 @@ pub(crate) struct Rejected {
     message: String,
     revision: u64,
     at: Instant,
+    /// The try that the output went back to. A frame of it, for a neighbour or
+    /// after a crash, is not the next successful assignment.
+    back_to: Option<AttemptNumber>,
 }
 
 /// Armed fallbacks, recorded rejections and owed terminal events, per output.
@@ -827,7 +831,10 @@ impl Server {
         };
         let fallback = self.rejections.fallbacks.remove(&name);
         if applied == protocol::Applied::FirstFrame {
-            self.rejections.rejected.remove(&name);
+            let number = self.attempts.get(&name).map(|attempts| attempts.number());
+            self.rejections
+                .rejected
+                .retain(|output, rejected| *output != name || rejected.back_to == number);
             if fallback.is_some() {
                 // Cleanup delayed settlement past the frame's Store write.
                 // The next write can prune sound kept only for this fallback.
@@ -1522,6 +1529,7 @@ impl Server {
             eprintln!("manager: topology of the rollback of {outputs:?}: {error:#}");
         }
         for (name, fallback) in restore {
+            let back_to = self.attempts.get(&name).map(|attempts| attempts.number());
             self.rejections.rejected.insert(
                 name,
                 Rejected {
@@ -1531,6 +1539,7 @@ impl Server {
                     message: message.clone(),
                     revision: self.revision,
                     at: Instant::now(),
+                    back_to,
                 },
             );
         }

@@ -33,7 +33,7 @@ pub(crate) fn retry_delay(failures: u8) -> Duration {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LaunchBudget {
     starts: u8,
-    last: Option<Instant>,
+    pub(crate) last: Option<Instant>,
 }
 
 impl LaunchBudget {

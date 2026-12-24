@@ -4092,6 +4092,19 @@ impl Server {
             .collect()
     }
 
+    /// [`Self::ensure_launch_marker`] for a launch that can wait: the Store that
+    /// cannot be written now may be written by the next pass. `false`: not yet.
+    fn launch_marker_ready(&mut self) -> Result<bool> {
+        match self.ensure_launch_marker() {
+            Ok(()) => Ok(true),
+            Err(error) if !self.uncertain => {
+                eprintln!("manager: a launch waits until the Store can be written: {error:#}");
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Record unclean runtime before spawning, reusing the marker saved
     /// with the accepted intent if it is already durable.
     fn ensure_launch_marker(&mut self) -> Result<()> {
@@ -4727,7 +4740,9 @@ impl Server {
             if activation == Some(Activation::Recover) {
                 for assignment in &assignments {
                     self.recover_output(&assignment.output)?;
-                    self.state.recovered(&assignment.output)?;
+                    if !self.shows_undisturbed(&assignment.output) {
+                        self.state.recovered(&assignment.output)?;
+                    }
                 }
             }
             for assignment in assignments {
@@ -5339,10 +5354,26 @@ impl Server {
                 .all(|request| request == worker.ticket.request)
     }
 
+    /// The process of `name` shows, and no other one is on its way or in doubt.
+    fn shows_undisturbed(&self, name: &str) -> bool {
+        self.standing_doubt(name).is_none()
+            && !self.candidates.contains_key(name)
+            && !self.quarantine.iter().any(|worker| worker.output == name)
+            && self.active.get(name).is_some_and(|worker| {
+                worker.stage == Stage::Active
+                    && !worker.failed_or_finished()
+                    && !self.recovery.closed(worker.ticket)
+            })
+    }
+
     fn validate_recovery(&self, assignments: &[Assignment]) -> Result<()> {
         let recovery_required =
             |message: &'static str| control::Refusal::new(ErrorCode::RecoveryRequired, message);
         for assignment in assignments {
+            if self.shows_undisturbed(&assignment.output) {
+                // Its process goes on; only the stop of further ones is lifted.
+                continue;
+            }
             ensure!(
                 self.recovery
                     .group_generations(&assignment.output)
@@ -5377,7 +5408,10 @@ impl Server {
             );
         }
         ensure!(
-            self.recovery_audio_retired(assignments),
+            assignments.iter().all(|assignment| {
+                self.shows_undisturbed(&assignment.output)
+                    || self.recovery_audio_retired(std::slice::from_ref(assignment))
+            }),
             recovery_required(
                 "owned audio output still requires actual retirement before recovery"
             )
@@ -6764,7 +6798,7 @@ impl Server {
     ) -> Result<bool> {
         let subject = rejection::Subject::Output(name.to_owned());
         let rejected = self.reject_assignment(&subject, code, reason);
-        if !matches!(rejected, Ok(true)) {
+        if !matches!(rejected, Ok(true)) && !self.keep_what_shows(name) {
             self.refuse_try(name, false, attempt::StopKind::of_refusal(code), problem);
         }
         // reject_assignment settles the owed events on error.

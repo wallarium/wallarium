@@ -833,6 +833,7 @@ impl Server {
         name: &str,
     ) -> Option<wlr_control::protocol::Transition> {
         let pending = self.launch_owed_for(name)
+            || self.waited_peer(name).is_some()
             || (self.accepted_work.is_some() && self.rejections.owes(name));
         pending.then_some(wlr_control::protocol::Transition::Reconfiguring)
     }
@@ -2378,14 +2379,13 @@ impl Server {
         if !self.group_launch_ready(id, &specification.members) {
             return Ok(false);
         }
-        if !self.admit_launch(&names)? {
+        // Runtime marker before any child, as for an accepted Start.
+        if !self.launch_marker_ready()? || !self.admit_launch(&names)? {
             return Ok(false);
         }
         for member in &specification.members {
             self.state.recovered(&member.output)?;
         }
-        // Runtime marker before any child, as for an accepted Start.
-        self.ensure_launch_marker()?;
         self.spawn_group(specification)?;
         Ok(true)
     }
@@ -2560,10 +2560,9 @@ impl Server {
             !self.output_requires_recovery(name),
             crate::manager::OutputRecoveryRequired
         );
-        if !self.admit_launch(&[name.to_owned()])? {
+        if !self.launch_marker_ready()? || !self.admit_launch(&[name.to_owned()])? {
             return Ok(());
         }
-        self.ensure_launch_marker()?;
         let ticket = self.state.begin(assignment.clone(), Instant::now())?;
         if let Err(error) = self.spawn_output_candidate(assignment, ticket) {
             self.cancel_controller_candidate(name);
@@ -2774,10 +2773,9 @@ impl Server {
             !self.output_requires_recovery(name),
             crate::manager::OutputRecoveryRequired
         );
-        if !self.admit_launch(&[name.to_owned()])? {
+        if !self.launch_marker_ready()? || !self.admit_launch(&[name.to_owned()])? {
             return Ok(false);
         }
-        self.ensure_launch_marker()?;
         let ticket = self
             .state
             .begin_candidate(assignment.clone(), Instant::now())?;

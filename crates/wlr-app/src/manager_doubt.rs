@@ -181,7 +181,9 @@ impl Server {
             .attempts
             .get(name)
             .is_some_and(|attempts| attempts.failures().0 > 0 || attempts.retry_armed());
-        (self.restart_pending(name) || (restarts && self.launch_owed_for(name)))
+        (self.restart_pending(name)
+            || self.waited_peer(name).is_some()
+            || (restarts && self.launch_owed_for(name)))
             && self.owners(name).showing.is_none()
             && self.standing_doubt(name).is_none()
     }
@@ -200,7 +202,7 @@ impl Server {
     /// [`Self::answer_doubts`], and the output takes a wallpaper again. A stop
     /// of its launches is the matter of [`Self::follow_command`].
     pub(super) fn answer_recovery(&mut self, name: &str) -> Result<()> {
-        if self.output_requires_recovery(name) {
+        if self.output_requires_recovery(name) && !self.shows_undisturbed(name) {
             self.state.recovered(name)?;
         }
         self.answer_doubts(name);

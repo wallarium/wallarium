@@ -18,6 +18,7 @@ use wlr_host_env::clock::BootInstant;
 
 #[cfg(test)]
 use super::controller_audio::group_id;
+use super::group_runtime::Launch;
 use super::group_runtime::output_owners::Owner;
 use super::rejection::Subject;
 use super::topology::RefusalKey;
@@ -923,7 +924,11 @@ impl Server {
                 continue;
             };
             if let Some(request) = self.showing_request(&name) {
-                if self.recovery.adopt_try(request, &name, number) {
+                self.recovery.adopt_try(request, &name, number);
+                // The one place that learns of the first frame of a try, whether
+                // its process is separate or shared.
+                let shown = self.attempts.get(&name).is_some_and(Attempts::has_shown);
+                if !shown {
                     self.wallpaper_shown(&name);
                 }
             } else if let Some(request) = self.serving_request(&name) {
@@ -959,6 +964,46 @@ impl Server {
         {
             output.last_failure = Some(failure);
         }
+    }
+
+    /// Another process of the wallpaper that `name` still shows came to nothing:
+    /// it was started for a command, to read changed files or to bring the sound
+    /// back. The picture stays, and nothing more is asked of its process.
+    /// `false`: no such process shows.
+    pub(super) fn keep_what_shows(&mut self, name: &str) -> bool {
+        let Some(wanted) = self.desired.get(name) else {
+            return false;
+        };
+        let worker = match self.owners(name).showing {
+            Some(Owner::Independent { ticket, .. }) => {
+                let confirmed = self.state.outputs.get(name);
+                let shows = confirmed.and_then(|output| output.confirmed.as_ref()) == Some(wanted);
+                self.active
+                    .get_mut(name)
+                    .filter(|worker| shows && worker.ticket == ticket)
+            }
+            Some(Owner::Member { id, .. }) => {
+                let id = id.to_owned();
+                let shows = self.groups.get(&id).is_some_and(|group| {
+                    group
+                        .shown_members()
+                        .any(|(output, shown)| output == name && shown == wanted)
+                });
+                self.groups
+                    .get_mut(&id)
+                    .filter(|_| shows)
+                    .map(|group| &mut group.worker)
+            }
+            None => None,
+        };
+        let Some(worker) = worker.filter(|worker| {
+            worker.files_changed || (worker.sound_rebuild && worker.wallpaper_sound_disabled())
+        }) else {
+            return false;
+        };
+        worker.files_changed = false;
+        worker.sound_rebuild = false;
+        true
     }
 
     /// The outputs that run separately until their next try.
@@ -1079,6 +1124,35 @@ impl Server {
         self.may_start(name) || (self.rejections.owes(name) && self.output_requires_recovery(name))
     }
 
+    /// The output whose restart `name` waits for, to start one Shared process
+    /// with it. Nothing shows on `name`, and nothing else is the matter with it.
+    pub(super) fn waited_peer(&self, name: &str) -> Option<String> {
+        if !self.enabled.contains(name) || !self.may_start(name) {
+            return None;
+        }
+        let owners = self.owners(name);
+        if owners.has_process() {
+            return None;
+        }
+        let id = self.desired_group_of(name)?;
+        self.desired_outputs_of(&id)
+            .into_iter()
+            .find(|peer| peer != name && self.restart_pending(peer))
+    }
+
+    /// A launch is owed that no event has to come for first: its outputs are
+    /// connected and a display is there.
+    pub(super) fn launch_can_start_unasked(&self) -> bool {
+        !self.launches_wait_for_display()
+            && self.launches().iter().any(|launch| match launch {
+                Launch::Output(name) => !self.output_absent(name),
+                Launch::Group(id) => {
+                    let names = self.desired_outputs_of(id);
+                    names.iter().any(|name| !self.output_absent(name))
+                }
+            })
+    }
+
     /// Nothing starts for `name` until a command: its launches are stopped, or
     /// the end of its last process is in doubt.
     pub(super) fn launch_blocked(&self, name: &str) -> bool {
@@ -1156,6 +1230,10 @@ impl Server {
     /// nothing failed since the last stable run. The same for a separate process
     /// and a Shared one.
     pub(super) fn restart_status(&self, name: &str) -> Option<ProcessRestart> {
+        if let Some(peer) = self.waited_peer(name) {
+            // They start together: what holds the peer back holds this one.
+            return self.restart_status(&peer);
+        }
         let wanted = self.desired.get(name)?;
         let attempts = self.attempts.get(name);
         let (failures, window) = attempts.map_or((0, 0), Attempts::failures);
@@ -1195,6 +1273,24 @@ impl Server {
             retry_delay_ms: delay,
             reason,
         })
+    }
+}
+
+#[cfg(test)]
+impl Attempts {
+    /// Everything that happened so far happened `by` earlier.
+    pub(super) fn test_age(&mut self, by: Duration) {
+        let attempt = &mut self.wanted;
+        for at in &mut attempt.failures.recent {
+            *at -= by;
+        }
+        for at in [
+            &mut attempt.failures.running_since,
+            &mut attempt.launches.last,
+            &mut attempt.gpu_lost,
+        ] {
+            *at = at.map(|at| at - by);
+        }
     }
 }
 
