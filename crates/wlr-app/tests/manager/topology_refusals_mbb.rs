@@ -5634,22 +5634,40 @@ fn regrouping_with_a_reused_id_waits_for_the_retiring_root() {
     assert_regrouped_active(&mut fixture, "desk", root);
 }
 
-/// A new process is only to share what A shows: without room for it A keeps its
-/// picture, and C gets a process of its own.
 #[test]
-fn regrouping_when_generations_do_not_fit_keeps_the_picture() {
+fn regrouping_when_generations_do_not_fit_detaches_before_preparation() {
     let mut fixture = MbbFixture::new();
     let (ticket, mut stale_peer) = prepare_regrouping(&mut fixture);
     fixture.runtime.base.low_memory();
-    let pid = fixture.server().groups["desk"].worker.owned.id();
+    let old_root = fixture.running;
+    let mut peer = supply_group_root(&mut fixture, "desk");
     regroup_with_c(&mut fixture, "desk");
-    assert_showing_old_a(&mut fixture, pid);
     let server = fixture.server();
+    assert_eq!(running_member(server, "A"), (MemberStage::Detaching, true));
+    assert!(server.owners("A").showing.is_none());
     assert!(!server.group_candidates.contains_key("desk"));
-    assert_eq!(server.alone().collect::<Vec<_>>(), ["C"]);
+    assert!(server.launches().contains(&Launch::Group("desk".into())));
 
     finish_stale_retirement(&mut fixture, ticket, &mut stale_peer);
-    assert_showing_old_a(&mut fixture, pid);
+    fixture.server().output_owners_invariant().unwrap();
+    assert_eq!(
+        fixture.server().groups["desk"].worker.ticket.request,
+        old_root
+    );
+    fixture.withdraw_running();
+    fixture.server().output_owners_invariant().unwrap();
+    fixture.poll_until("the regrouped root launched", |server| {
+        server.output_owners_invariant().unwrap();
+        server
+            .groups
+            .get("desk")
+            .is_some_and(|group| group.worker.ticket.request != old_root)
+    });
+    let root = fixture.server().groups["desk"].worker.ticket;
+    prepare_group_frames(&mut fixture, "desk", root, &mut peer);
+    present_group_frames(&mut fixture, "desk", root, 0, &mut peer);
+    present_group_frames(&mut fixture, "desk", root, 1, &mut peer);
+    assert_regrouped_active(&mut fixture, "desk", root);
 }
 
 fn prepare_regrouping(fixture: &mut MbbFixture) -> (Ticket, UnixStream) {

@@ -89,8 +89,7 @@ fn two_generations_that_do_not_fit_take_the_old_path() {
         matches!(&fit, CandidateFit::Exceeds { reason } if reason.contains("MemAvailable")),
         "unexpected group fit: {fit:?}"
     );
-    // For the same wallpaper nothing goes.
-    assert_eq!(server.group_switch("desk"), GroupSwitch::Apart);
+    assert_eq!(server.group_switch("desk"), GroupSwitch::BreakBeforeMake);
     apply_project(server, &other).expect("the new generation waits for the old one");
     let id = planned_group(server, &["A", "B"]);
     assert_ne!(id, "desk");

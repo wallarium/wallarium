@@ -842,7 +842,8 @@ fn running_three() -> RuntimeFixture {
 }
 
 #[test]
-fn a_removed_member_detaches_alone_and_an_added_one_runs_apart_without_room() {
+fn a_removed_member_detaches_alone_and_an_added_one_rebuilds() {
+    // The break-before-make path (decision `shared/group-make-before-break`).
     let mut fixture = running_three();
     fixture.base.low_memory();
     let other = fixture.base.scene_assignment("B").project;
@@ -867,21 +868,20 @@ fn a_removed_member_detaches_alone_and_an_added_one_runs_apart_without_room() {
         server.launches().contains(&Launch::Output("B".into())),
         "B continues as an independent output once it detached"
     );
-    // Adding a member cannot extend a running process, and there is no room for
-    // another one of all three: A and B keep their picture.
+    // Adding a member cannot extend a running process: a rebuild.
     let mut fixture = running();
     fixture.base.low_memory();
     let server = &mut fixture.base.server;
     let mut c = server.desired["A"].clone();
     c.output = "C".into();
     run_accepted(server, apply_request(&[c], Some("C"), None)).expect("C joins the recipe");
-    assert_eq!(planned_group(server, &["A", "B"]), "desk");
-    assert_eq!(server.launches(), [Launch::Output("C".into())].into());
+    assert_eq!(planned_group(server, &["A", "B", "C"]), "desk");
+    assert!(server.launches().contains(&Launch::Group("desk".into())));
     assert!(
-        !server.groups["desk"]
+        server.groups["desk"]
             .members
             .iter()
-            .any(|m| m.stop_requested)
+            .all(|m| m.stop_requested)
     );
 }
 

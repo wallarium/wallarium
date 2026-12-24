@@ -1116,25 +1116,20 @@ impl Server {
     /// How `outputs` join Shared process `id` (transition 1 of decision
     /// `shared/auto-topology`), a new one or a running one: make-before-break
     /// while something shows on one of them and two generations fit
-    /// (`shared/group-candidate-fit`). Without room, a process that is only to
-    /// share what shows already is not worth a dark output.
+    /// (`shared/group-candidate-fit`), otherwise break-before-make.
     pub(crate) fn merge_switch(&self, id: &str, outputs: &[String]) -> GroupSwitch {
         if !self.shows_inside(id) && !outputs.iter().any(|name| self.shown_outside(id, name)) {
             return GroupSwitch::BreakBeforeMake;
         }
-        let CandidateFit::Exceeds { reason } = self.candidate_fits(id) else {
-            return GroupSwitch::MakeBeforeBreak;
-        };
-        let shows = |name: &String| self.output_shows_its_wallpaper(name);
-        let (switch, what) = if outputs.iter().any(shows) {
-            (GroupSwitch::Apart, "its outputs stay apart")
-        } else {
-            (GroupSwitch::BreakBeforeMake, "break-before-make")
-        };
-        eprintln!(
-            "manager shared group {id}: the next generation does not fit next to what shows ({reason}); {what}"
-        );
-        switch
+        match self.candidate_fits(id) {
+            CandidateFit::Fits => GroupSwitch::MakeBeforeBreak,
+            CandidateFit::Exceeds { reason } => {
+                eprintln!(
+                    "manager shared group {id}: the next generation does not fit next to what shows ({reason}); break-before-make"
+                );
+                GroupSwitch::BreakBeforeMake
+            }
+        }
     }
 
     /// Running group `id` has the picture of one of its outputs.
@@ -1318,7 +1313,7 @@ impl Server {
             // generations fit (rule 1): it keeps showing, each member
             // detaches at the first frame of its output's separate process
             // (`launch_output`). Otherwise it retires first.
-            if self.group_switch(id) == GroupSwitch::BreakBeforeMake {
+            if self.group_switch(id) != GroupSwitch::MakeBeforeBreak {
                 result = crate::web::finish(result, self.retire_group(id));
             }
         }
@@ -1858,7 +1853,7 @@ impl Server {
                     // (make-before-break) or once the running one is gone.
                     let wanted = next.group(&id).is_some() && intent.start;
                     if !(group_retiring(&self.groups[&id])
-                        || (wanted && self.group_switch(&id) != GroupSwitch::BreakBeforeMake))
+                        || (wanted && self.group_switch(&id) == GroupSwitch::MakeBeforeBreak))
                     {
                         Self::detach_members(
                             self.groups.get_mut(&id),
@@ -2446,10 +2441,6 @@ impl Server {
                         self.release_displaced(id, &names)?;
                     }
                 }
-                GroupSwitch::Apart => {
-                    self.keep_apart(id, &names);
-                    return Ok(false);
-                }
                 GroupSwitch::BreakBeforeMake => {
                     self.retire_group(id)?;
                     self.release_displaced(id, &names)?;
@@ -2475,10 +2466,6 @@ impl Server {
                     if !self.candidate_started(id)? {
                         self.release_displaced(id, &names)?;
                     }
-                }
-                GroupSwitch::Apart => {
-                    self.keep_apart(id, &names);
-                    return Ok(false);
                 }
                 GroupSwitch::BreakBeforeMake => self.release_displaced(id, &names)?,
             }
@@ -2804,13 +2791,7 @@ impl Server {
                     || (worker.stage == Stage::AudioHandoff
                         && self.controller_withdrawal_pending(name)))
                 && !self.independent_candidate_wanted(name, worker)
-                && !matches!(
-                    self.owners(name).showing,
-                    Some(Owner::Independent {
-                        slot: IndependentSlot::Candidate,
-                        ..
-                    })
-                )
+                && !self.candidate_holds_the_only_picture(name)
         })?;
         let ticket = worker.ticket;
         self.state.cancel_ticket(name, ticket);

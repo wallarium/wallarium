@@ -1655,9 +1655,6 @@ pub(crate) enum GroupSwitch {
     /// a failure before the first frame relaunches the previous assignment
     /// (decision `manager/rollback-before-first-frame`).
     BreakBeforeMake,
-    /// Two generations do not fit, and the new one is only to share what some
-    /// outputs show already: those go on, the others get their own processes.
-    Apart,
 }
 
 /// Whether a candidate generation fits next to the running one (decision `shared/group-make-before-break`).
