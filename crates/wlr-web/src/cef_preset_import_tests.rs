@@ -605,7 +605,7 @@ fn gif_winning_origin_http_retains_bytes_frames_delays_and_repeat() {
         &mut || Ok(()),
     )
     .unwrap();
-    let wlr_content::RawImage::Animated(animation) = decoded else {
+    let wlr_content::RawImage::Animated(animation) = &decoded else {
         panic!("GIF must retain both frames")
     };
     assert_eq!(animation.extent(), [2, 2]);
@@ -613,15 +613,15 @@ fn gif_winning_origin_http_retains_bytes_frames_delays_and_repeat() {
     assert_eq!(animation.repeat(), wlr_content::AnimationRepeat::Infinite);
     assert_eq!(animation.cycle_duration(), Duration::from_millis(110));
     assert_eq!(
-        animation.frame_at(Duration::from_millis(39)).rgba,
+        decoded.frame_at(Duration::from_millis(39)).rgba,
         [255, 0, 0, 255].repeat(4)
     );
     assert_eq!(
-        animation.frame_at(Duration::from_millis(40)).rgba,
+        decoded.frame_at(Duration::from_millis(40)).rgba,
         [0, 0, 255, 255].repeat(4)
     );
     assert_eq!(
-        animation.frame_at(Duration::from_millis(109)).rgba,
+        decoded.frame_at(Duration::from_millis(109)).rgba,
         [0, 0, 255, 255].repeat(4)
     );
     assert_eq!(animation.frame_index(Duration::from_millis(110)), 0);

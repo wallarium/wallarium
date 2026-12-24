@@ -1,14 +1,14 @@
 //! Shared immutable imported pixels with explicit per-binding sampler policy.
-use crate::{DecodedAnimation, DecodedImage, RawImage, TextureSampling};
-use std::{sync::Arc, time::Duration};
+use crate::{DecodedImage, RawImage, TextureSampling};
+use std::{borrow::Cow, sync::Arc, time::Duration};
 
 /// Owned imported frames shared by a Scene and independently prepared outputs.
 ///
 /// Cloning shares immutable pixel storage, never pixels or mutable playback state.
 /// Each renderer owns its frame index and GPU texture. Sampling is explicit per
 /// binding; this wrapper invents no TEX flags, defaults or upstream raw policy.
-/// Construction wraps ownership only: consumers validate public image dimensions,
-/// every frame's exact RGBA length and retained count before GPU allocation.
+/// Construction wraps ownership only: consumers validate the public dimensions
+/// and byte length of a still image before GPU allocation.
 #[derive(Debug)]
 pub struct RawImageSource {
     image: Arc<RawImage>,
@@ -37,9 +37,13 @@ impl RawImageSource {
     pub fn extent(&self) -> [u32; 2] {
         self.image.extent()
     }
-    /// Returns all retained frame bytes, not only the currently selected frame.
-    pub fn decoded_bytes(&self) -> usize {
-        self.image.decoded_bytes()
+    /// Returns the shared still pixels or compressed frames.
+    pub fn image(&self) -> &RawImage {
+        &self.image
+    }
+    /// Returns the bytes shown pixels hold, see [`RawImage::retained_bytes`].
+    pub fn retained_bytes(&self) -> usize {
+        self.image.retained_bytes()
     }
     /// Returns the retained surface count for independent consumer validation.
     pub fn frame_count(&self) -> usize {
@@ -49,19 +53,9 @@ impl RawImageSource {
     pub fn frame_index(&self, time: Duration) -> usize {
         self.image.frame_index(time)
     }
-    /// Borrows the selected full canvas without copying or advancing a decoder.
-    pub fn frame_at(&self, time: Duration) -> &DecodedImage {
+    /// Returns the shown canvas as RGBA8, expanding it from an animation.
+    pub fn frame_at(&self, time: Duration) -> Cow<'_, DecodedImage> {
         self.image.frame_at(time)
-    }
-    /// Borrows every retained surface for validation before resource allocation.
-    pub fn frames(&self) -> impl Iterator<Item = &DecodedImage> {
-        let (single, animation) = match self.image.as_ref() {
-            RawImage::Static(image) => (Some(image), None),
-            RawImage::Animated(animation) => (None, Some(animation)),
-        };
-        single
-            .into_iter()
-            .chain(animation.into_iter().flat_map(DecodedAnimation::frames))
     }
 }
 impl Clone for RawImageSource {
@@ -97,14 +91,8 @@ mod tests {
         );
         let second = source.clone();
         let alternate = source.with_sampling(clamp);
-        assert!(std::ptr::eq(
-            source.frame_at(Duration::ZERO),
-            second.frame_at(Duration::from_secs(9))
-        ));
-        assert!(std::ptr::eq(
-            source.frame_at(Duration::ZERO),
-            alternate.frame_at(Duration::ZERO)
-        ));
+        assert!(std::ptr::eq(source.image(), second.image()));
+        assert!(std::ptr::eq(source.image(), alternate.image()));
         assert_eq!(source.sampling(), repeat);
         assert_eq!(alternate.sampling(), clamp);
         drop(source);
@@ -113,9 +101,8 @@ mod tests {
             [1, 2, 3, 4, 5, 6, 7, 8]
         );
         assert_eq!(alternate.extent(), [2, 1]);
-        assert_eq!(alternate.decoded_bytes(), 8);
+        assert_eq!(alternate.retained_bytes(), 8);
         assert_eq!(alternate.frame_count(), 1);
-        assert_eq!(alternate.frames().count(), 1);
         assert_eq!(alternate.frame_index(Duration::MAX), 0);
     }
     #[test]
@@ -139,11 +126,6 @@ mod tests {
             RawImageSource::new(raw, policy(TextureAddress::Repeat, TextureFilter::Linear));
         let other = source.clone();
         assert_eq!(source.frame_count(), 2);
-        assert_eq!(source.decoded_bytes(), 8);
-        assert_eq!(
-            source.frames().map(|frame| frame.rgba.len()).sum::<usize>(),
-            8
-        );
         assert_eq!(source.frame_at(Duration::ZERO).rgba, [255, 0, 0, 255]);
         assert_eq!(
             other.frame_at(Duration::from_millis(10)).rgba,
@@ -154,9 +136,6 @@ mod tests {
             [255, 0, 0, 255],
             "sampling another output never advances this source"
         );
-        assert!(std::ptr::eq(
-            source.frames().nth(1).unwrap(),
-            other.frames().nth(1).unwrap()
-        ));
+        assert!(std::ptr::eq(source.image(), other.image()));
     }
 }

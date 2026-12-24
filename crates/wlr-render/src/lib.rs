@@ -1740,7 +1740,7 @@ fn image_reservation(
             }
         }
         wlr_content::ImageSource::Raw(source) => {
-            (timed_image::reservation(source)?, source.extent())
+            (timed_image::reservation(source, bc)?, source.extent())
         }
         wlr_content::ImageSource::Video(binding) => {
             (timed_image::video_reservation(binding)?, binding.extent())
@@ -1901,6 +1901,9 @@ pub struct SceneRenderer {
     /// Last observed pointer in scene UV (Y down), shared by `g_PointerPosition`
     /// and particle control points (decision `shaders/pointer-position-raw`).
     pointer_position: Option<[f32; 2]>,
+    /// Whether the last production reached the queue. Canvases it recorded a
+    /// frame for are stale otherwise.
+    production_submitted: bool,
     timed_images: Vec<(usize, timed_image::TimedSource)>,
     draw_order: Vec<wlr_content::SceneDraw>,
     /// Composition membership by image index, retained across live draw replacement.
@@ -2054,9 +2057,10 @@ impl ImagePreparation<'_, '_, '_> {
                 targets.len() - 1
             }
             wlr_content::ImageSource::Raw(source) => {
-                targets.push(authored::upload_raw(gpu, source)?);
+                let (target, frames) = timed_image::prepare(gpu, source)?;
+                targets.push(target);
                 let index = targets.len() - 1;
-                timed_images.push((index, timed_image::TimedSource::new(source)));
+                timed_images.push((index, frames));
                 timed = Some(timed_images.len() - 1);
                 index
             }
@@ -3395,6 +3399,7 @@ impl SceneRenderer {
             active_producers,
             parallax: scene.parallax.is_some(),
             histories,
+            production_submitted: true,
             history_initialized: false,
             history_last_time: None,
             pass_layout: layout,
@@ -4627,6 +4632,16 @@ impl SceneRenderer {
             .layer_revision
             .checked_add(1)
             .ok_or_else(|| RenderError::Input("scene production revision overflow".into()))?;
+        if !std::mem::replace(&mut self.production_submitted, false) {
+            for (_, source) in &mut self.timed_images {
+                source.forget_frame();
+            }
+            for pass in self.images.iter_mut().flat_map(|image| &mut image.passes) {
+                if let PreparedPass::Authored(pass) = pass {
+                    pass.forget_frames();
+                }
+            }
+        }
         let needed = &self.work.needed;
         for &(image, index) in &self.animated_passes {
             if !needed[image] {
@@ -4640,24 +4655,6 @@ impl SceneRenderer {
             }
         }
         self.effect_cache.prepare(revision, needed);
-        for (image, &produce) in self.images.iter_mut().zip(needed) {
-            if !produce {
-                continue;
-            }
-            // Every timed input samples the current source time on its first
-            // visible frame, even when it skipped every earlier production.
-            for (target, source) in &mut self.timed_images[image.timed_range.clone()] {
-                source.update(gpu, &self.targets[*target], time);
-            }
-            if let Some(puppet) = &mut image.puppet {
-                puppet.update(gpu, time);
-            }
-            for pass in &mut image.passes {
-                if let PreparedPass::Authored(pass) = pass {
-                    pass.update_images(gpu, time);
-                }
-            }
-        }
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -4667,6 +4664,24 @@ impl SceneRenderer {
             timing.begin();
             timing.open(&mut encoder, "produce")
         });
+        for (image, &produce) in self.images.iter_mut().zip(needed) {
+            if !produce {
+                continue;
+            }
+            // Every timed input samples the current source time on its first
+            // visible frame, even when it skipped every earlier production.
+            for (target, source) in &mut self.timed_images[image.timed_range.clone()] {
+                source.update(gpu, &mut encoder, &self.targets[*target], time);
+            }
+            if let Some(puppet) = &mut image.puppet {
+                puppet.update(gpu, time);
+            }
+            for pass in &mut image.passes {
+                if let PreparedPass::Authored(pass) = pass {
+                    pass.update_images(gpu, &mut encoder, time);
+                }
+            }
+        }
         self.particles
             .set_audio_spectrum(&self.audio_spectrum.bands16);
         self.particles.set_pointer_position(self.pointer_position);
@@ -4938,6 +4953,7 @@ impl SceneRenderer {
         // Bloom's snapshot reads are submitted on this same queue before the
         // next production can submit writes to the snapshot.
         gpu.queue.submit([encoder.finish()]);
+        self.production_submitted = true;
         if let Some(timing) = timing {
             timing.submitted(gpu);
         }

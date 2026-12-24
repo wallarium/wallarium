@@ -71,7 +71,7 @@ pub(crate) fn decode_animated_source(
     )
     .map_err(|error| crate::texture::with_scene_budget_context(error, *budget, assets.limits))?;
     let total = budget
-        .checked_add(image.decoded_bytes())
+        .checked_add(image.retained_bytes())
         .filter(|total| *total <= limits.scene_decoded_bytes)
         .ok_or_else(|| invalid(path, "scene animated texture budget exceeded"))?;
     *budget = total;
@@ -821,8 +821,8 @@ fn sampling_policies(
     Ok(policies)
 }
 
-// Public RawImage::Static can be malformed even when codec output is bounded.
-// Validate all immutable frames before deriving worker sampling/layout metadata.
+// A public still image can be malformed even when codec output is bounded.
+// Validate it before deriving worker sampling/layout metadata.
 fn raw_storage(source: &RawImageSource, asset: &str) -> Result<[u32; 2], ContentError> {
     let extent = source.extent();
     if extent.contains(&0)
@@ -835,28 +835,10 @@ fn raw_storage(source: &RawImageSource, asset: &str) -> Result<[u32; 2], Content
         ));
     }
     let canvas = u64::from(extent[0]) * u64::from(extent[1]) * 4;
-    let mut frames = 0usize;
-    let mut bytes = 0u64;
-    for frame in source.frames() {
-        if [frame.width, frame.height] != extent || frame.rgba.len() as u64 != canvas {
-            return Err(invalid(
-                asset,
-                "raw binding frame dimensions/bytes disagree",
-            ));
-        }
-        frames += 1;
-        if frames > 512 {
-            return Err(invalid(asset, "raw binding frame count exceeds profile"));
-        }
-        bytes = bytes
-            .checked_add(canvas)
-            .ok_or_else(|| invalid(asset, "raw binding byte sum overflow"))?;
-    }
-    if frames == 0 || frames != source.frame_count() || bytes != source.decoded_bytes() as u64 {
-        return Err(invalid(
-            asset,
-            "raw binding frame count/decoded bytes disagree",
-        ));
+    if let crate::RawImage::Static(image) = source.image()
+        && image.rgba.len() as u64 != canvas
+    {
+        return Err(invalid(asset, "raw binding bytes disagree with its canvas"));
     }
     Ok(extent)
 }

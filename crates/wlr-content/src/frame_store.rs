@@ -1,0 +1,354 @@
+//! Compressed frames of an animated texture; only the shown one is expanded.
+
+use std::{num::NonZeroU32, time::Duration};
+
+use crate::{ContentError, DecodedImage, RawImage, TexelLayout, invalid};
+
+/// Most frames an animation keeps; the renderer profile relies on it.
+pub(crate) const MAX_FRAMES: usize = 512;
+/// Longest admitted cycle.
+pub(crate) const MAX_CYCLE: Duration = Duration::from_secs(86_400);
+/// Stored bytes of a frame are compressed in independent chunks of this many
+/// raw bytes, so a large frame can be expanded by several threads.
+const CHUNK_BYTES: usize = 1 << 20;
+
+/// Number of complete animation playthroughs, followed by the final frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AnimationRepeat {
+    /// Restart after every cycle.
+    Infinite,
+    /// Play this many complete cycles, then retain the final frame.
+    Finite(NonZeroU32),
+}
+
+/// Pixel layout shared by every frame of a store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FrameLayout {
+    /// Shown canvas.
+    pub extent: [u32; 2],
+    /// Stored level: the canvas, or the whole 4×4 blocks that cover it.
+    pub storage: [u32; 2],
+    pub texels: TexelLayout,
+}
+
+impl FrameLayout {
+    pub(crate) fn rgba(extent: [u32; 2]) -> Self {
+        Self {
+            extent,
+            storage: extent,
+            texels: TexelLayout::Rgba8,
+        }
+    }
+
+    /// Raw bytes of one stored frame.
+    fn bytes(self, asset: &str) -> Result<usize, ContentError> {
+        self.texels
+            .level_bytes(self.storage)
+            .and_then(|bytes| usize::try_from(bytes).ok())
+            .filter(|&bytes| bytes > 0 && bytes <= isize::MAX as usize)
+            .ok_or_else(|| invalid(asset, "animation canvas size"))
+    }
+
+    /// The canvas at `offset` of a stored level as RGBA8.
+    fn canvas(self, level: &[u8], offset: [u32; 2]) -> DecodedImage {
+        let Self {
+            extent,
+            storage,
+            texels,
+        } = self;
+        let rgba = texels
+            .rgba_level(storage, level)
+            .expect("a stored level has the size of its layout");
+        let rgba = if extent == storage {
+            rgba.into_owned()
+        } else {
+            crop_rows(
+                &rgba,
+                storage[0] as usize * 4,
+                offset.map(|side| side as usize),
+                extent.map(|side| side as usize),
+                4,
+            )
+        };
+        DecodedImage {
+            width: extent[0],
+            height: extent[1],
+            rgba,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct StoredLevel {
+    chunks: Vec<Box<[u8]>>,
+    /// Canvas origin inside the level.
+    offset: [u32; 2],
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct StoredFrame {
+    level: StoredLevel,
+    /// Exclusive end inside the cycle.
+    end: Duration,
+}
+
+/// Immutable frames of one animation, at least two: BC1–3 as stored blocks, anything else as
+/// RGBA8, compressed with LZ4 (decision `scene/animated-frames-compressed`).
+#[derive(Debug, PartialEq, Eq)]
+pub struct FrameStore {
+    layout: FrameLayout,
+    frames: Vec<StoredFrame>,
+    repeat: AnimationRepeat,
+    cycle: Duration,
+    frame_bytes: usize,
+    stored_bytes: usize,
+}
+
+impl FrameStore {
+    /// Returns the canvas extent shared by every frame.
+    pub fn extent(&self) -> [u32; 2] {
+        self.layout.extent
+    }
+
+    /// Returns the extent of the stored level [`Self::expand`] writes.
+    pub fn storage(&self) -> [u32; 2] {
+        self.layout.storage
+    }
+
+    /// Returns the layout of the bytes [`Self::expand`] writes.
+    pub fn texels(&self) -> TexelLayout {
+        self.layout.texels
+    }
+
+    /// Returns the canvas origin inside the stored level of a frame.
+    ///
+    /// # Panics
+    /// If `index` is outside [`Self::frame_count`].
+    pub fn offset(&self, index: usize) -> [u32; 2] {
+        self.frames[index].level.offset
+    }
+
+    /// Returns the number of frames.
+    pub fn frame_count(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Returns the bytes playing holds: every compressed frame and one expanded.
+    pub fn retained_bytes(&self) -> usize {
+        self.stored_bytes + self.frame_bytes
+    }
+
+    /// Returns the exact duration of one complete cycle.
+    pub fn cycle_duration(&self) -> Duration {
+        self.cycle
+    }
+
+    /// Returns the retained playthrough policy.
+    pub fn repeat(&self) -> AnimationRepeat {
+        self.repeat
+    }
+
+    /// Selects a frame using the host's active, pause-aware clock.
+    ///
+    /// Exact endpoints select the following frame; an infinite cycle boundary
+    /// selects frame zero. Backward samples require no mutable playback state.
+    pub fn frame_index(&self, active_time: Duration) -> usize {
+        let cycle = self.cycle.as_nanos();
+        let time = active_time.as_nanos();
+        if let AnimationRepeat::Finite(count) = self.repeat {
+            // Both factors are bounded during construction (one day/u32 cycles).
+            if time / cycle >= u128::from(count.get()) {
+                return self.frames.len() - 1;
+            }
+        }
+        let position = time % cycle;
+        self.frames
+            .partition_point(|frame| frame.end.as_nanos() <= position)
+    }
+
+    /// Replaces `buffer` with the stored level of a frame, reusing its memory.
+    ///
+    /// # Panics
+    /// If `index` is outside [`Self::frame_count`].
+    pub fn expand(&self, index: usize, buffer: &mut Vec<u8>) {
+        buffer.resize(self.frame_bytes, 0);
+        let chunks = &self.frames[index].level.chunks;
+        for (raw, stored) in buffer.chunks_mut(CHUNK_BYTES).zip(chunks) {
+            let written = lz4_flex::block::decompress_into(stored, raw);
+            assert_eq!(written.ok(), Some(raw.len()), "a chunk this store made");
+        }
+    }
+
+    /// Returns the canvas of a frame as RGBA8.
+    ///
+    /// # Panics
+    /// If `index` is outside [`Self::frame_count`].
+    pub fn rgba(&self, index: usize) -> DecodedImage {
+        let mut level = Vec::new();
+        self.expand(index, &mut level);
+        self.layout.canvas(&level, self.offset(index))
+    }
+}
+
+/// Copies `size` cells of `cell` bytes at `origin` out of rows of `stride` bytes.
+pub(crate) fn crop_rows(
+    bytes: &[u8],
+    stride: usize,
+    origin: [usize; 2],
+    size: [usize; 2],
+    cell: usize,
+) -> Vec<u8> {
+    let row = size[0] * cell;
+    let mut out = Vec::with_capacity(row * size[1]);
+    for y in origin[1]..origin[1] + size[1] {
+        let start = y * stride + origin[0] * cell;
+        out.extend_from_slice(&bytes[start..start + row]);
+    }
+    out
+}
+
+/// Collects decoded frames in any order while their size stays in budget. A
+/// single frame is a still picture, so it is kept as one from the start.
+pub(crate) struct FrameStoreBuilder<'a> {
+    layout: FrameLayout,
+    frame_bytes: usize,
+    levels: Vec<StoredLevel>,
+    stored_bytes: usize,
+    still: Option<DecodedImage>,
+    limit: usize,
+    asset: &'a str,
+    scratch: Vec<u8>,
+}
+
+impl<'a> FrameStoreBuilder<'a> {
+    /// `limit` bounds the retained bytes together with what the caller holds
+    /// meanwhile.
+    pub(crate) fn new(
+        layout: FrameLayout,
+        count: usize,
+        limit: usize,
+        asset: &'a str,
+    ) -> Result<Self, ContentError> {
+        if !(1..=MAX_FRAMES).contains(&count) {
+            return Err(invalid(asset, "animation frame count outside 1..512"));
+        }
+        let shown = if count == 1 {
+            FrameLayout::rgba(layout.extent)
+        } else {
+            layout
+        };
+        Ok(Self {
+            layout,
+            frame_bytes: shown.bytes(asset)?,
+            levels: vec![StoredLevel::default(); count],
+            stored_bytes: 0,
+            still: None,
+            limit,
+            asset,
+            scratch: Vec::new(),
+        })
+    }
+
+    /// Refuses `held` bytes of the caller that do not fit beside the frames.
+    pub(crate) fn admit(&self, held: usize) -> Result<(), ContentError> {
+        let retained = self.stored_bytes + self.frame_bytes;
+        if retained
+            .checked_add(held)
+            .is_none_or(|total| total > self.limit)
+        {
+            return Err(invalid(
+                self.asset,
+                format!(
+                    "animation exceeds decoded byte limit (compressed frames and one expanded: {retained}, decoding: {held}, cap: {})",
+                    self.limit
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Stores one frame; `held` are the bytes the caller keeps at this moment.
+    pub(crate) fn set(
+        &mut self,
+        index: usize,
+        level: &[u8],
+        offset: [u32; 2],
+        held: usize,
+    ) -> Result<(), ContentError> {
+        let FrameLayout {
+            extent, storage, ..
+        } = self.layout;
+        let inside = (0..2).all(|axis| {
+            offset[axis]
+                .checked_add(extent[axis])
+                .is_some_and(|end| end <= storage[axis])
+        });
+        if level.len() != self.layout.bytes(self.asset)? || !inside {
+            return Err(invalid(self.asset, "animation frame disagrees with canvas"));
+        }
+        self.admit(held)?;
+        if self.levels.len() == 1 {
+            self.still = Some(self.layout.canvas(level, offset));
+            return Ok(());
+        }
+        let mut chunks = Vec::with_capacity(level.len().div_ceil(CHUNK_BYTES));
+        for raw in level.chunks(CHUNK_BYTES) {
+            self.scratch
+                .resize(lz4_flex::block::get_maximum_output_size(raw.len()), 0);
+            let length = lz4_flex::block::compress_into(raw, &mut self.scratch)
+                .map_err(|error| invalid(self.asset, format!("frame compression: {error}")))?;
+            self.stored_bytes += length;
+            self.admit(held)?;
+            chunks.push(Box::from(&self.scratch[..length]));
+        }
+        self.levels[index] = StoredLevel { chunks, offset };
+        Ok(())
+    }
+
+    /// Returns the still picture of a single frame, or the animation. Its
+    /// durations must be positive and the cycle at most one day.
+    pub(crate) fn finish(
+        self,
+        durations: &[Duration],
+        repeat: AnimationRepeat,
+    ) -> Result<RawImage, ContentError> {
+        let missing = || invalid(self.asset, "animation frame was not decoded");
+        if self.levels.len() == 1 {
+            return self.still.map(RawImage::Static).ok_or_else(missing);
+        }
+        if durations.len() != self.levels.len() {
+            return Err(invalid(self.asset, "animation frame count disagrees"));
+        }
+        let mut cycle = Duration::ZERO;
+        let mut frames = Vec::with_capacity(durations.len());
+        for (level, &duration) in self.levels.into_iter().zip(durations) {
+            if level.chunks.is_empty() {
+                return Err(missing());
+            }
+            if duration.is_zero() {
+                return Err(invalid(
+                    self.asset,
+                    "animation frame duration must be positive",
+                ));
+            }
+            cycle = cycle
+                .checked_add(duration)
+                .filter(|end| *end <= MAX_CYCLE)
+                .ok_or_else(|| invalid(self.asset, "animation cycle exceeds one day"))?;
+            frames.push(StoredFrame { level, end: cycle });
+        }
+        Ok(RawImage::Animated(FrameStore {
+            layout: self.layout,
+            frames,
+            repeat,
+            cycle,
+            frame_bytes: self.frame_bytes,
+            stored_bytes: self.stored_bytes,
+        }))
+    }
+}
+
+#[cfg(test)]
+#[path = "frame_store_tests.rs"]
+mod tests;

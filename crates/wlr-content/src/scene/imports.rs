@@ -394,7 +394,7 @@ impl<'resolved> TextureImports<'resolved> {
         stamp.verify(&file, relative)?;
         super::check_preparation(options, relative)?;
         let total = budget
-            .checked_add(image.decoded_bytes())
+            .checked_add(image.retained_bytes())
             .ok_or_else(|| invalid(relative, "scene raw frame byte budget overflow"))?;
         if total > limits.scene_decoded_bytes {
             return Err(invalid(relative, "scene raw frame byte budget exceeded"));
@@ -515,19 +515,15 @@ mod tests {
     #[test]
     fn all_retained_bytes_charge_once_and_cache_shares_owned_pixels() {
         let f = Fixture::gif();
-        // Two retained 3x2 RGBA frames = 48 bytes; bounded scratch = 72 bytes.
-        let assets = f.assets(120);
+        let assets = f.assets(1024);
         let mut imports = TextureImports::new(Some(&f.resolved));
         let mut budget = 0;
         let first = imports
             .load("picture", "files/image.gif", &assets, &mut budget, None)
             .unwrap();
         assert_eq!(first.frame_count(), 2);
-        assert_eq!(first.decoded_bytes(), 48);
-        assert_eq!(
-            budget, 48,
-            "Scene must charge every retained frame, not only frame zero"
-        );
+        let charged = first.retained_bytes();
+        assert_eq!(budget, charged, "every compressed frame and one expanded");
         assert_eq!(
             first.frame_at(Duration::ZERO).rgba,
             [31, 47, 59, 255].repeat(6)
@@ -541,17 +537,16 @@ mod tests {
         let second = imports
             .load("picture", "files/image.gif", &assets, &mut budget, None)
             .unwrap();
-        assert_eq!(budget, 48);
+        assert_eq!(budget, charged);
         assert_eq!(second.frame_count(), 2);
-        for (first, second) in first.frames().zip(second.frames()) {
-            assert_eq!(first.rgba.as_ptr(), second.rgba.as_ptr());
-        }
+        assert!(std::ptr::eq(first.image(), second.image()));
         let f = Fixture::gif();
-        let assets = f.assets(119);
+        // The compositor needs three 3x2 RGBA canvases beside the frames.
+        let assets = f.assets(charged + 72 - 1);
         let mut imports = TextureImports::new(Some(&f.resolved));
         let mut budget = 0;
         assert!(
-            matches!(imports.load("picture", "files/image.gif", &assets, &mut budget, None),Err(ContentError::Invalid {asset,reason}) if asset=="files/image.gif" && reason=="raw image retained and scratch buffers exceed decoded budget")
+            matches!(imports.load("picture", "files/image.gif", &assets, &mut budget, None),Err(ContentError::Invalid {asset,reason}) if asset=="files/image.gif" && reason.contains("decoded byte limit"))
         );
         assert_eq!(budget, 0);
         assert!(imports.cache.is_empty());

@@ -8,9 +8,8 @@ use std::{
 
 use wlr_content::{
     AuthoredPass, ImageEffect, ImageSource, LocalHistoryId, LocalTargetId, MaterialLevel,
-    MaterialTexture, MediaThumbnailKind, PassAttribute, PassContext, PassTexture, RawImageSource,
-    SceneImage, SourceCopy, TexelLayout, TextureAddress, TextureFilter, TextureInfo,
-    TextureSampling,
+    MaterialTexture, MediaThumbnailKind, PassAttribute, PassContext, PassTexture, SceneImage,
+    SourceCopy, TexelLayout, TextureAddress, TextureFilter, TextureInfo, TextureSampling,
     shader::{
         compiler,
         model::{
@@ -165,7 +164,7 @@ pub(super) fn source_upload_bytes(
     mip_chain_bytes(&copy.info, std::iter::once(level), copy.texels, false, bc)
 }
 
-const COPY_UNIFORM_BYTES: u64 = std::mem::size_of::<[f32; 4]>() as u64;
+pub(super) const COPY_UNIFORM_BYTES: u64 = std::mem::size_of::<[f32; 4]>() as u64;
 
 pub(super) fn copy_bytes(copy: &SourceCopy) -> Result<u64, RenderError> {
     // One logical target plus the aligned crop-scale uniform.
@@ -753,7 +752,7 @@ pub(super) fn reserve(pass: &AuthoredPass, bc: bool) -> Result<u64, RenderError>
                 let texture = asset.asset_texture().expect("matched TEX asset");
                 add(&mut bytes, material_bytes(texture, bc)?)?;
             }
-            PassTexture::Raw(source) => add(&mut bytes, timed_image::reservation(source)?)?,
+            PassTexture::Raw(source) => add(&mut bytes, timed_image::reservation(source, bc)?)?,
             PassTexture::Video(binding) => {
                 add(&mut bytes, timed_image::video_reservation(binding)?)?;
             }
@@ -849,13 +848,6 @@ fn finish_preparation<T>(
 pub(super) fn new_target(gpu: &Gpu, size: [u32; 2]) -> Result<ImageTarget, RenderError> {
     checked(gpu, || {
         ImageTarget::new_scene(gpu, size[0], size[1], wgpu::TextureFormat::Rgba8Unorm)
-    })
-}
-
-pub(super) fn upload_raw(gpu: &Gpu, source: &RawImageSource) -> Result<ImageTarget, RenderError> {
-    timed_image::reservation(source)?;
-    checked(gpu, || {
-        ImageTarget::upload(gpu, source.frame_at(std::time::Duration::ZERO))
     })
 }
 
@@ -1495,12 +1487,9 @@ impl PreparedPass {
                         texture.info.sampling
                     }
                     PassTexture::Raw(source) => {
-                        // Whole-scene reservation already validated every immutable frame.
-                        textures.insert(
-                            slot,
-                            ImageTarget::upload(gpu, source.frame_at(std::time::Duration::ZERO))?,
-                        );
-                        timed_images.insert(slot, timed_image::TimedSource::new(source));
+                        let (target, timed) = timed_image::prepare(gpu, source)?;
+                        textures.insert(slot, target);
+                        timed_images.insert(slot, timed);
                         source.sampling()
                     }
                     PassTexture::Video(binding) => {
@@ -2015,82 +2004,15 @@ impl PreparedPass {
         output: usize,
     ) -> Result<Self, RenderError> {
         checked(gpu, || {
-            let layout = gpu
-                .device
-                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("logical-source-copy-layout"),
-                    entries: &[
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 0,
-                            visibility: wgpu::ShaderStages::VERTEX,
-                            ty: wgpu::BindingType::Buffer {
-                                ty: wgpu::BufferBindingType::Uniform,
-                                has_dynamic_offset: false,
-                                min_binding_size: wgpu::BufferSize::new(16),
-                            },
-                            count: None,
-                        },
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 1,
-                            visibility: wgpu::ShaderStages::FRAGMENT,
-                            ty: wgpu::BindingType::Texture {
-                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                                view_dimension: wgpu::TextureViewDimension::D2,
-                                multisampled: false,
-                            },
-                            count: None,
-                        },
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 2,
-                            visibility: wgpu::ShaderStages::FRAGMENT,
-                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                            count: None,
-                        },
-                    ],
-                });
-            let crop = [
-                info.logical[0] as f32 / info.storage[0] as f32,
-                info.logical[1] as f32 / info.storage[1] as f32,
-                0.0,
-                0.0,
-            ];
-            let uniform = buffer_init(
-                &gpu.device,
-                &wgpu::util::BufferInitDescriptor {
-                    label: Some("logical-source-crop-scale"),
-                    contents: bytemuck::cast_slice(&crop),
-                    usage: wgpu::BufferUsages::UNIFORM,
-                },
-            )?;
-            let sampling = sampler(gpu, info.sampling);
-            let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("logical-source-copy"),
-                layout: &layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: uniform.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&source.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&sampling),
-                    },
-                ],
-            });
-            // Built here: a copy may draw before the scene is complete.
-            let pipeline = pipeline(gpu, COPY, "vertex", COPY, "fragment", &layout, None).into();
+            let copy = CropCopy::new(gpu, source, info.logical, info.storage, info.sampling)?;
             Ok(Self {
-                pipeline,
-                bind,
+                pipeline: copy.pipeline.into(),
+                bind: copy.bind,
                 media_bindings: None,
                 uniforms: BTreeMap::from([(
                     0,
                     Uniform {
-                        buffer: uniform,
+                        buffer: copy.uniform,
                         time_offsets: Vec::new(),
                         audio_spectrum: Vec::new(),
                         host_values: Vec::new(),
@@ -2100,12 +2022,12 @@ impl PreparedPass {
                     },
                 )]),
                 vertex: None,
-                vertex_count: 6,
+                vertex_count: CropCopy::VERTICES,
                 output,
                 timing_name: None,
                 cache_reads: effect_cache::Reads::default(),
                 _textures: BTreeMap::new(),
-                _samplers: BTreeMap::from([(0, sampling)]),
+                _samplers: BTreeMap::from([(0, copy.sampling)]),
                 #[cfg(test)]
                 sampler_creation_requests: BTreeMap::new(),
                 #[cfg(test)]
@@ -2226,9 +2148,21 @@ impl PreparedPass {
         }
     }
 
-    pub(super) fn update_images(&mut self, gpu: &Gpu, time: std::time::Duration) {
+    pub(super) fn update_images(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        time: std::time::Duration,
+    ) {
         for (slot, source) in &mut self.timed_images {
-            source.update(gpu, &self._textures[slot], time);
+            source.update(gpu, encoder, &self._textures[slot], time);
+        }
+    }
+
+    /// See [`timed_image::TimedSource::forget_frame`].
+    pub(super) fn forget_frames(&mut self) {
+        for source in self.timed_images.values_mut() {
+            source.forget_frame();
         }
     }
 
@@ -2366,8 +2300,135 @@ fn pipeline(
     })
 }
 
+/// Draws a rectangle of a stored level into a canvas, texel for texel.
+#[derive(Debug)]
+pub(super) struct CropCopy {
+    pipeline: wgpu::RenderPipeline,
+    bind: wgpu::BindGroup,
+    uniform: wgpu::Buffer,
+    sampling: wgpu::Sampler,
+    logical: [u32; 2],
+    storage: [u32; 2],
+}
+
+impl CropCopy {
+    const VERTICES: u32 = 6;
+
+    /// The rectangle starts at the level's origin until [`Self::draw_from`] moves it.
+    pub(super) fn new(
+        gpu: &Gpu,
+        source: &ImageTarget,
+        logical: [u32; 2],
+        storage: [u32; 2],
+        sampling: TextureSampling,
+    ) -> Result<Self, RenderError> {
+        let layout = gpu
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("logical-source-copy-layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: wgpu::BufferSize::new(16),
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+        let uniform = buffer_init(
+            &gpu.device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("logical-source-crop-scale"),
+                contents: bytemuck::cast_slice(&crop_uniform(logical, storage, [0; 2])),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            },
+        )?;
+        let sampling = sampler(gpu, sampling);
+        let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("logical-source-copy"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&source.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&sampling),
+                },
+            ],
+        });
+        Ok(Self {
+            // Built here: a copy may draw before the scene is complete.
+            pipeline: pipeline(gpu, COPY, "vertex", COPY, "fragment", &layout, None),
+            bind,
+            uniform,
+            sampling,
+            logical,
+            storage,
+        })
+    }
+
+    /// Fills `target` with the rectangle at `offset`; one call per submission.
+    pub(super) fn draw_from(
+        &self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        offset: [u32; 2],
+    ) {
+        let crop = crop_uniform(self.logical, self.storage, offset);
+        gpu.queue
+            .write_buffer(&self.uniform, 0, bytemuck::cast_slice(&crop));
+        let mut draw = begin_timed_pass(
+            encoder,
+            target,
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            None,
+        );
+        draw.set_pipeline(&self.pipeline);
+        draw.set_bind_group(0, &self.bind, &[]);
+        draw.draw(0..Self::VERTICES, 0..1);
+    }
+}
+
+/// UV scale and origin of a rectangle inside a stored level.
+fn crop_uniform(logical: [u32; 2], storage: [u32; 2], offset: [u32; 2]) -> [f32; 4] {
+    let uv = |texels: u32, axis: usize| texels as f32 / storage[axis] as f32;
+    [
+        uv(logical[0], 0),
+        uv(logical[1], 1),
+        uv(offset[0], 0),
+        uv(offset[1], 1),
+    ]
+}
+
 const COPY: &str = r#"
-struct Crop { scale: vec4<f32> }
+struct Crop { rect: vec4<f32> }
 @group(0) @binding(0) var<uniform> crop: Crop;
 @group(0) @binding(1) var image: texture_2d<f32>;
 @group(0) @binding(2) var sampling: sampler;
@@ -2376,7 +2437,7 @@ struct Varying { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f
     let points = array<vec2<f32>, 6>(vec2(0.0,0.0),vec2(0.0,1.0),vec2(1.0,1.0),
         vec2(0.0,0.0),vec2(1.0,1.0),vec2(1.0,0.0));
     let uv = points[id];
-    return Varying(vec4(uv.x*2.0-1.0,1.0-uv.y*2.0,0.0,1.0),uv*crop.scale.xy);
+    return Varying(vec4(uv.x*2.0-1.0,1.0-uv.y*2.0,0.0,1.0),uv*crop.rect.xy+crop.rect.zw);
 }
 @fragment fn fragment(value: Varying) -> @location(0) vec4<f32> {
     return textureSampleLevel(image,sampling,value.uv,0.0);
@@ -2390,6 +2451,20 @@ pub(super) mod tests {
         PassGeometry, PreparedUniform,
         shader::model::{InterfaceVar, PipelineInput, SamplerBinding, ValueType},
     };
+
+    /// A device that cannot sample block-compressed textures.
+    pub(crate) fn gpu_without_bc() -> Gpu {
+        let mut gpu = Gpu::new(Gpu::instance(), None).unwrap();
+        let (device, queue) = pollster::block_on(
+            gpu.adapter
+                .request_device(&wgpu::DeviceDescriptor::default()),
+        )
+        .unwrap();
+        gpu.device = device;
+        gpu.queue = crate::GpuQueue::new(queue);
+        assert!(!gpu.bc_textures());
+        gpu
+    }
 
     pub(super) fn info() -> TextureInfo {
         TextureInfo {

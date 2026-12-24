@@ -17,6 +17,7 @@ pub use audio_reactivity::{AudioReactivity, AudioReader, audio_reactivity};
 mod decoded_images;
 pub use decoded_images::{DecodedImages, DecodedImagesGuard, EncodedImage, keep_decoded_images};
 mod frame;
+mod frame_store;
 mod fs_beneath;
 mod lighting;
 pub mod load_trace;
@@ -73,6 +74,7 @@ pub use frame::{
     AlphaMode, ColorSpace, CpuFrameView, CpuYuv420FrameView, PixelFormat, Yuv420Color,
     Yuv420Format, YuvMatrix, YuvPrimaries, YuvRange, YuvTransfer,
 };
+pub use frame_store::{AnimationRepeat, FrameStore};
 pub use lighting::{
     LayerFrame, LayerMatrices, LightCounts, LightField, LightKind, LightUniform, SceneLight,
     SceneLighting,
@@ -93,7 +95,7 @@ pub use properties_schema::{
     PropertySchema, PropertyValue, RejectionCode, ValueSource,
 };
 pub use property::{PropertyIdentity, PropertyModule, Vec3Slot, Vec3Target};
-pub use raw_image::{AnimationRepeat, DecodedAnimation, RawImage, decode_raw_image};
+pub use raw_image::{RawImage, decode_raw_image};
 pub use raw_image_source::RawImageSource;
 pub use scene::{
     load_scene, load_scene_from_project, load_scene_from_project_with_budget,

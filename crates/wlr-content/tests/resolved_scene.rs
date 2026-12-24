@@ -228,7 +228,7 @@ fn active_import_uses_winning_anchored_origin_and_preserves_quad_not_canvas() {
     let scene = load_scene_from_resolved(&resolved, None).unwrap();
     let raw = imported(&scene);
     assert_eq!(raw.extent(), [3, 2]);
-    assert_eq!(raw.decoded_bytes(), 24);
+    assert_eq!(raw.retained_bytes(), 24);
     assert_eq!(
         raw.frame_at(Duration::ZERO).rgba,
         [91, 82, 73, 128].repeat(6)
@@ -351,7 +351,6 @@ fn active_gif_retains_all_frames_and_each_output_can_sample_its_active_time() {
     let scene = load_scene_from_resolved(&resolved, None).unwrap();
     let raw = imported(&scene);
     assert_eq!(raw.frame_count(), 2);
-    assert_eq!(raw.decoded_bytes(), 48);
     assert_eq!(
         raw.frame_at(Duration::ZERO).rgba,
         [31, 47, 59, 255].repeat(6)
@@ -422,10 +421,7 @@ fn active_base_and_named_effect_imports_prepare_through_owned_worker_once_per_pa
     let wlr_content::PassTexture::Raw(mask) = &effect.textures[&1] else {
         panic!("expected named import")
     };
-    assert_eq!(
-        base_image.frames().next().unwrap().rgba.as_ptr(),
-        mask.frames().next().unwrap().rgba.as_ptr()
-    );
+    assert!(std::ptr::eq(base_image.image(), mask.image()));
 }
 
 #[test]
@@ -480,7 +476,7 @@ fn resolved_budget_keeps_import_authority_threshold_snapshot_and_cancel_boundary
     .unwrap();
     assert_eq!(scene.images[0].color[3], 0.25);
     let raw = imported(&scene);
-    assert_eq!(raw.decoded_bytes(), 360_000);
+    assert_eq!(raw.retained_bytes(), 360_000);
     assert_eq!(raw.frame_at(Duration::ZERO).rgba, pixels);
     let default = load_scene_from_resolved(&resolved, None).unwrap();
     assert_eq!(imported(&default).frame_at(Duration::ZERO).rgba, pixels);
