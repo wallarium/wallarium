@@ -47,7 +47,42 @@ pub struct Form {
     mixed: BTreeSet<Field>,
 }
 
+/// What the fields show after [`Form::follow`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Shown {
+    /// The value of every field.
+    pub settings: Settings,
+    /// Fields that show «different» instead.
+    pub mixed: BTreeSet<Field>,
+    /// Whether something waits for «Apply».
+    pub dirty: bool,
+}
+
 impl Form {
+    /// Fills the form anew and tells what to show. The fields the user has changed
+    /// and not applied keep the value of `edit` (with the fields that still showed
+    /// «different»); the others follow the status.
+    pub fn follow(
+        &mut self,
+        status: Option<&Status>,
+        outputs: &[String],
+        edit: Option<(&Settings, &BTreeSet<Field>)>,
+    ) -> Shown {
+        let changed = edit.map(|(edited, mixed)| self.changed_fields(edited, mixed));
+        self.fill(status, outputs);
+        let mut shown = Shown {
+            settings: self.loaded.clone().unwrap_or_default(),
+            mixed: self.mixed.clone(),
+            dirty: false,
+        };
+        if let (Some((edited, _)), Some(changed), false) = (edit, changed, self.own.is_empty()) {
+            shown.settings = multi_edit::merged(&shown.settings, edited, &changed);
+            shown.mixed.retain(|field| !changed.contains(field));
+            shown.dirty = self.changed(&shown.settings, &shown.mixed);
+        }
+        shown
+    }
+
     /// The form is filled from `status` for `outputs`; an output without an
     /// assignment has no settings to edit and is left out.
     pub fn fill(&mut self, status: Option<&Status>, outputs: &[String]) {
@@ -341,5 +376,47 @@ mod tests {
         assert!(form.contains_outputs(&names(&["DP-2"])));
         assert!(!form.contains_outputs(&names(&["DP-2", "DP-3"])));
         assert!(!form.contains_outputs(&names(&[])));
+    }
+
+    /// «Apply» sent the frame rate, and the user went on with the pointer before
+    /// the answer; meanwhile the person's editor changed the placement.
+    #[test]
+    fn an_edit_made_before_the_answer_waits_for_the_next_apply() {
+        let outputs = names(&["DP-1"]);
+        let mut form = filled(&status(&[with_fps("DP-1", 10)]));
+        let edited = Settings {
+            fps: 48,
+            ..pointer_off(&form)
+        };
+        let answer = Assignment {
+            fit: wlr_control::protocol::Fit::Contain,
+            ..with_fps("DP-1", 48)
+        };
+        let answer = status(&[answer]);
+        let shown = form.follow(Some(&answer), &outputs, Some((&edited, NONE)));
+        assert!(shown.dirty, "the pointer waits");
+        assert_eq!((shown.settings.fps, shown.settings.pointer), (48, false));
+        assert_eq!(
+            shown.settings.fit.mode,
+            wlr_control::protocol::Fit::Contain,
+            "a field nobody touched here"
+        );
+        let edits = form.edits(&shown.settings, &shown.mixed);
+        let sent = settings_command(Some(&answer), &edits, form.bases()).expect("an edit");
+        assert_eq!(
+            asked(&sent),
+            json!({"wallpapers": [{"wallpaper": "scene", "set": {"mouse": false}}]})
+        );
+        // The answer has all of it: nothing waits.
+        let all = Assignment {
+            pointer: Some(false),
+            ..with_fps("DP-1", 48)
+        };
+        let shown = form.follow(
+            Some(&status(&[all])),
+            &outputs,
+            Some((&shown.settings, NONE)),
+        );
+        assert!(!shown.dirty);
     }
 }
