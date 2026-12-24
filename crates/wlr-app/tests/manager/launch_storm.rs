@@ -123,6 +123,10 @@ struct World {
     just_gone: Vec<(String, PathBuf)>,
     /// Monitors the manager left dark in passing although they were to show.
     darkened: Vec<Darkness>,
+    /// The settings are kept in every pass, without the thread of a file.
+    settles: bool,
+    /// Passes for which a monitor shows what was chosen and nobody keeps it.
+    forgotten: std::collections::BTreeMap<String, usize>,
     /// Passes and accepted commands so far.
     passes: u64,
     commands: u64,
@@ -230,6 +234,8 @@ impl World {
             chosen: Default::default(),
             just_gone: Vec::new(),
             darkened: Vec::new(),
+            settles: false,
+            forgotten: Default::default(),
             passes: 0,
             commands: 0,
             denied: Vec::new(),
@@ -329,6 +335,13 @@ impl World {
         }
         self.just_gone.clear();
         self.passes += 1;
+        if self.settles {
+            if let Err(error) = changes::pass(self.server()) {
+                eprintln!("storm settings: {error:#}");
+            }
+            self.note_launches();
+            self.choices_are_kept();
+        }
         self.note_launches();
         self.server().run_accepted_work();
         self.note_launches();
@@ -896,9 +909,9 @@ impl World {
             // what an unproven end still holds is not removed.
             let theirs = match crate::manager_runtime::control::error_code(error, false) {
                 ErrorCode::UnknownOutput => true,
-                ErrorCode::RecoveryRequired => ["Start", "Apply", "RemoveAssignment"]
-                    .iter()
-                    .any(|command| what.starts_with(command)),
+                ErrorCode::RecoveryRequired => {
+                    what.starts_with("Start") || what.contains(r#""wallpaper": String("none")"#)
+                }
                 _ => false,
             };
             if !theirs {
@@ -1065,6 +1078,39 @@ impl World {
         }
         for (pid, event) in lost {
             self.say(pid, &event);
+        }
+    }
+
+    /// What a person chose for a monitor and sees there is what the service wants
+    /// there, and what the settings say or are about to.
+    fn choices_are_kept(&mut self) {
+        // A process that has to go is still seen for a while.
+        const GOING: usize = 40;
+        let forgotten = std::mem::take(&mut self.forgotten);
+        for output in OUTPUTS {
+            let server = &self.fixture.server;
+            let Some((_, picture)) = self.picture(output) else {
+                continue;
+            };
+            let settled = server.enabled.contains(output)
+                && self.chosen.get(output) == Some(picture)
+                && !server.rejections.owes(output)
+                && !server.candidates.contains_key(output)
+                && server.recovery_requirement(output).is_none();
+            let Some(wished) = changes::wished(server, output).filter(|_| settled) else {
+                continue;
+            };
+            let wanted = server.desired.get(output).map(|wanted| &wanted.project);
+            if wanted != Some(picture) || wished.as_ref() != Some(picture) {
+                let told = format!(
+                    "{output} shows {picture:?}, the service wants {wanted:?}, the settings {wished:?}"
+                );
+                let passes = 1 + forgotten.get(output).unwrap_or(&0);
+                if passes == GOING {
+                    self.unshown.push(told);
+                }
+                self.forgotten.insert(output.to_owned(), passes);
+            }
         }
     }
 
