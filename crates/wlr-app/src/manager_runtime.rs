@@ -142,8 +142,6 @@ pub(crate) mod output_registry;
 #[path = "manager_install.rs"]
 pub(crate) mod install;
 
-/// Not asked by the manager yet: that needs the one answer about launches.
-#[cfg(all(test, target_os = "linux"))]
 #[path = "manager_desktop_guard.rs"]
 mod desktop_guard;
 
@@ -2682,6 +2680,9 @@ struct Server {
     memory: Option<memory::Memory>,
     /// The person's settings file (`serve --settings`).
     settings: Option<std::sync::Arc<settings::Desk>>,
+    /// Keeps wallpapers that bring the desktop down from starting by themselves.
+    /// `None`: nothing here tells how a desktop ends.
+    desktop_keeper: Option<desktop_guard::DesktopKeeper>,
     /// Trusted helper paths of the installation, located at `serve`
     /// (decision `packaging/worker-paths-install-property`); unconfigured until then.
     installation: install::Installation,
@@ -2953,6 +2954,8 @@ fn serve(directory: &Path, memory: Option<&Path>, settings: &Path) -> Result<()>
     // which counts as open at the full rate.
     server.configure_desktop(desktop_policy::Mode::SERVICE_DEFAULT)?;
     server.memory = memory;
+    // Before the first wallpaper of this service is launched.
+    server.guard_the_desktop();
     // The watch reports from now on
     // (decision `manager/output-registry`).
     server.load_output_registry()?;
@@ -3017,6 +3020,8 @@ fn serve(directory: &Path, memory: Option<&Path>, settings: &Path) -> Result<()>
         stop_cause(server.quiesce.is_some(), stop.is_stopped(), result.is_ok())
     };
     server.journal_stop_phase("loop-exit", format_args!(r#","cause":"{cause}""#));
+    // Asked before anything is stopped, read when everything is.
+    let desktop_end = server.ask_the_desktop();
     // Only a signal sets the stop flag inside the loop; quiesce breaks it with
     // `server.quiesce` and leaves the flag clear.
     let signal_stop = stop.is_stopped() && server.quiesce.is_none();
@@ -3069,6 +3074,7 @@ fn serve(directory: &Path, memory: Option<&Path>, settings: &Path) -> Result<()>
         crate::web::finish(cleanup, accepted),
         drained,
     ));
+    server.judge_the_desktop(desktop_end, drain_deadline);
     server.finish_settings(drain_deadline);
     server.finish_memory(drain_deadline, &urgent);
     let endpoint_cleanup = if cleanup.is_ok() {
@@ -3777,6 +3783,7 @@ impl Server {
             service_epoch: None,
             memory: None,
             settings: None,
+            desktop_keeper: None,
             installation: install::Installation::unconfigured(),
             desktop,
             signals: desktop_signals::Signals::new(desktop_signals::Environment::for_manager()),

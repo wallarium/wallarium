@@ -1905,3 +1905,104 @@ fn a_volume_during_a_refusal_leaves_a_wallpaper_that_can_be_chosen() {
     told.early_refusals = true;
     live_through(&told);
 }
+
+/// The desktop ended twice soon after wallpapers were started, and none starts
+/// by itself (decision `manager/desktop-guard`).
+mod held_desktop {
+    use wlr_control::protocol::ProblemCode;
+
+    use super::*;
+    use crate::manager_runtime::desktop_guard::DesktopKeeper;
+
+    /// A session that begins with `first` on A and `second` on B, both on.
+    fn session(held: bool, first: Wallpaper, second: Wallpaper) -> Person {
+        let mut person = Person::new(&story(3, Vec::new()));
+        let world = &mut person.world;
+        let of = |wallpaper| match wallpaper {
+            Wallpaper::First => world.good[0].clone(),
+            _ => world.good[1].clone(),
+        };
+        let wanted = [on(&of(first), "A"), on(&of(second), "B")];
+        let server = world.server();
+        server.desktop_keeper = Some(DesktopKeeper::for_test(held));
+        for assignment in wanted {
+            let name = assignment.output.clone();
+            server.enabled.insert(name.clone());
+            server.state.outputs.entry(name.clone()).or_default();
+            server.desired.insert(name, assignment);
+        }
+        let next = server.planned(&server.desired, &server.enabled);
+        server.set_desired(&next).unwrap();
+        server.persist(None, false).unwrap();
+        person.pause(Pause::Rest, "the session begins");
+        person
+    }
+
+    fn shows(person: &Person, name: &str) -> Option<std::path::PathBuf> {
+        person.world.picture(name).map(|picture| picture.1.clone())
+    }
+
+    /// The reason `name` waits for a person.
+    fn waits(person: &mut Person, name: &str) -> Option<ProblemCode> {
+        let status = person.status();
+        let output = status.iter().find(|output| output.name == name)?;
+        let restart = output.process.as_ref()?.restart.as_ref()?;
+        Some(restart.reason.as_ref()?.code.clone())
+    }
+
+    #[test]
+    fn only_what_a_person_starts_is_shown() {
+        for second in [Wallpaper::First, Wallpaper::Second] {
+            let shared = second == Wallpaper::First;
+            let mut person = session(true, Wallpaper::First, second);
+            for name in ["A", "B"] {
+                assert_eq!(shows(&person, name), None);
+                assert_eq!(waits(&mut person, name), Some(ProblemCode::DesktopEnded));
+            }
+            person.act(&Act::Start(vec!["A"]));
+            person.pause(Pause::Rest, "started");
+            assert!(shows(&person, "A").is_some());
+            // One process shows the same wallpaper on both.
+            assert_eq!(shows(&person, "B").is_some(), shared);
+        }
+    }
+
+    /// The person chooses another wallpaper, and it does not work: what was
+    /// there before is there again, on and held, with the reason.
+    #[test]
+    fn a_refused_choice_brings_back_what_was_wanted() {
+        for second in [Wallpaper::First, Wallpaper::Second] {
+            let mut person = session(true, Wallpaper::First, second);
+            let before = person.world.server().desired.clone();
+            person.choose(Wallpaper::Broken, &["A"]);
+            person.pause(Pause::Minutes(1), "refused");
+            let server = person.world.server();
+            assert_eq!(server.desired, before);
+            assert!(server.enabled.contains("A"));
+            assert_eq!(shows(&person, "A"), None, "nobody asked for it");
+            assert_eq!(waits(&mut person, "A"), Some(ProblemCode::DesktopEnded));
+
+            person.act(&Act::Start(vec!["A"]));
+            person.pause(Pause::Rest, "started");
+            assert!(shows(&person, "A").is_some());
+        }
+    }
+
+    /// The minute belongs to the desktop: a monitor that is away does not hold it.
+    #[test]
+    fn a_monitor_that_is_away_does_not_prolong_the_trial() {
+        let mut person = Person::new(&story(3, Vec::new()));
+        person.world.server().desktop_keeper = Some(DesktopKeeper::for_test(false));
+        person.act(&Act::Unplug(vec!["B"]));
+        person.choose(Wallpaper::First, &["A"]);
+        person.choose(Wallpaper::First, &["B"]);
+        person.pause(Pause::Rest, "A shows");
+        assert!(shows(&person, "A").is_some() && shows(&person, "B").is_none());
+        let server = person.world.server();
+        let now = std::time::Instant::now();
+        server.observe_the_desktop(now);
+        assert!(!server.desktop_keeper.as_ref().unwrap().trial_is_over());
+        server.observe_the_desktop(now + std::time::Duration::from_secs(61));
+        assert!(server.desktop_keeper.as_ref().unwrap().trial_is_over());
+    }
+}

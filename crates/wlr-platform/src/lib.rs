@@ -92,7 +92,7 @@ pub use desktop_end::DesktopEnd;
 pub use desktop_stacking::{DesktopManager, DesktopStacking, StackingRule, StackingWarning};
 pub use display_hold::{DisplayHoldError, hold_display};
 #[cfg(target_os = "linux")]
-pub use display_session::display_server;
+pub use display_session::{DisplayQuestion, DisplayWitness, display_server};
 pub use frame_stats::{FrameSource, FrameStats};
 #[cfg(target_os = "linux")]
 pub use gnome::GnomeRefusal;

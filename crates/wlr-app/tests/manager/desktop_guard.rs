@@ -25,7 +25,7 @@ fn login(guard: &mut DesktopGuard, pid: u32, end: DesktopEnd) {
     if !guard.holds("A") {
         guard.launch(&desktop);
     }
-    guard.ended(end, false);
+    guard.ended(end);
 }
 
 #[test]
@@ -89,7 +89,7 @@ fn a_service_that_crashes_on_a_living_desktop_continues_its_trial() {
         assert!(!guard.launch(&desktop));
     }
     assert_eq!(guard.score, 0);
-    guard.ended(DesktopEnd::Crashed, false);
+    guard.ended(DesktopEnd::Crashed);
     assert_eq!(guard.score, CRASHED);
 }
 
@@ -116,18 +116,19 @@ fn a_minute_forgives_everything_but_what_is_held() {
         guard.encode().unwrap(),
         DesktopGuard::default().encode().unwrap()
     );
-    assert!(!guard.ended(DesktopEnd::Crashed, false), "hours later");
+    assert!(!guard.ended(DesktopEnd::Crashed), "hours later");
     assert_eq!(guard.score, 0);
 }
 
 #[test]
-fn a_crash_right_after_a_late_change_counts_though_the_trial_is_over() {
+fn a_late_change_opens_a_trial_of_its_own() {
     let mut guard = DesktopGuard::default();
     guard.launch(&desktop("a", 1));
     guard.lasted(&names([]), &names(["A"]));
-    assert!(guard.ended(DesktopEnd::Crashed, true));
+    assert!(guard.launch(&desktop("a", 1)));
+    assert!(guard.ended(DesktopEnd::Crashed));
     assert_eq!(guard.score, CRASHED);
-    assert!(!guard.ended(DesktopEnd::Whole, true), "nothing to write");
+    assert!(!guard.ended(DesktopEnd::Whole), "nothing to write");
 }
 
 #[test]
@@ -169,7 +170,7 @@ fn a_monitor_is_let_go_by_a_minute_and_not_by_the_command() {
 fn another_wallpaper_that_crashes_too_leaves_everything_held() {
     let mut guard = held();
     guard.launch(&desktop("a", 1));
-    guard.ended(DesktopEnd::Crashed, false);
+    guard.ended(DesktopEnd::Crashed);
     assert!(read_again(&guard).holds("A"));
 }
 
@@ -196,6 +197,136 @@ fn a_malformed_document_is_an_error_and_the_score_does_not_wrap() {
     }
     let mut guard = held();
     guard.score = u8::MAX;
-    guard.ended(DesktopEnd::Crashed, true);
+    guard.ended(DesktopEnd::Crashed);
     assert_eq!(guard.score, u8::MAX);
+}
+
+/// The guard in a service whose processes are only registered. With real
+/// plans and refusals: `held_desktop` in `storm_stories.rs`.
+#[cfg(target_os = "linux")]
+mod in_the_service {
+    use super::super::super::{memory, tests::Fixture};
+    use super::*;
+
+    /// A monitor with a wallpaper, turned on, on a desktop with `guard`.
+    fn service(guard: DesktopGuard) -> Fixture {
+        let mut fixture = Fixture::new();
+        let assignment = fixture.scene_assignment("A");
+        fixture.install(vec![assignment]);
+        let server = &mut fixture.server;
+        server.enabled = names(["A"]);
+        server.memory = Some(memory::Memory::open(&fixture.root.join("memory")).unwrap());
+        let (keeper, _) = DesktopKeeper::new(guard, DesktopId::for_test(9), Instant::now());
+        server.desktop_keeper = Some(keeper);
+        fixture
+    }
+
+    fn keeper(fixture: &mut Fixture) -> &mut DesktopKeeper {
+        fixture.server.desktop_keeper.as_mut().unwrap()
+    }
+
+    fn saved(fixture: &mut Fixture) -> DesktopGuard {
+        let memory = fixture.server.memory.take().unwrap();
+        memory.close(
+            Instant::now() + Duration::from_secs(10),
+            &wlr_platform::StopToken::default(),
+        );
+        memory::Memory::open(&fixture.root.join("memory"))
+            .unwrap()
+            .take_desktop()
+    }
+
+    #[test]
+    fn a_desktop_without_a_picture_is_not_judged() {
+        let mut fixture = service(DesktopGuard::default());
+        fixture.server.desktop_is_tried();
+        fixture.server.judge_the_desktop(None, Instant::now());
+        let guard = saved(&mut fixture);
+        assert!(guard.trial.is_none() && guard.score == 0);
+
+        // Nor does the trial wait for a picture for ever, or forgive without one.
+        let mut fixture = service(DesktopGuard {
+            score: CRASHED,
+            ..DesktopGuard::default()
+        });
+        fixture.server.desktop_is_tried();
+        let end = keeper(&mut fixture).deadline().expect("a limit");
+        fixture
+            .server
+            .observe_the_desktop(end - Duration::from_millis(1));
+        assert_ne!(keeper(&mut fixture).trial, Trial::Over);
+        fixture.server.observe_the_desktop(end);
+        assert_eq!(keeper(&mut fixture).trial, Trial::Over);
+        let guard = saved(&mut fixture);
+        assert!(guard.trial.is_none() && guard.score == CRASHED);
+    }
+
+    #[test]
+    fn an_end_with_a_picture_is_judged_and_saved() {
+        let mut fixture = service(DesktopGuard::default());
+        fixture.server.desktop_is_tried();
+        keeper(&mut fixture).trial = Trial::Shows(Instant::now());
+        fixture.server.judge_the_desktop(None, Instant::now());
+        assert_eq!(saved(&mut fixture).score, UNEXPLAINED, "nothing answered");
+
+        // The service was started again within the minute: the one before may
+        // have shown something.
+        let mut guard = DesktopGuard::default();
+        guard.launch(&DesktopId::for_test(9));
+        let mut fixture = service(guard);
+        fixture.server.judge_the_desktop(None, Instant::now());
+        assert_eq!(saved(&mut fixture).score, UNEXPLAINED);
+    }
+
+    #[test]
+    fn a_launch_within_the_minute_does_not_prolong_it() {
+        let mut fixture = service(DesktopGuard::default());
+        let shows = Trial::Shows(Instant::now());
+        fixture.server.desktop_is_tried();
+        keeper(&mut fixture).trial = shows;
+        fixture.server.desktop_is_tried();
+        assert_eq!(keeper(&mut fixture).trial, shows);
+        // What is held is let go by a minute of its own.
+        keeper(&mut fixture).guard = held();
+        fixture.server.desktop_is_tried();
+        assert!(matches!(keeper(&mut fixture).trial, Trial::Launched(_)));
+    }
+
+    /// The wrapper of KWin starts a crashed one again, and the service lives on.
+    #[test]
+    fn a_display_server_that_came_back_had_crashed() {
+        let mut fixture = service(DesktopGuard::default());
+        for score in [CRASHED, 2 * CRASHED] {
+            assert!(fixture.server.held_by_the_desktop("A").is_none());
+            fixture.server.ask_the_keeper(vec!["A".into()]);
+            fixture.server.desktop_is_tried();
+            keeper(&mut fixture).trial = Trial::Shows(Instant::now());
+            keeper(&mut fixture).lost = true;
+            fixture.server.observe_the_desktop(Instant::now());
+            assert_eq!(keeper(&mut fixture).guard.score, score);
+        }
+        assert!(
+            fixture.server.held_by_the_desktop("A").is_some(),
+            "what was asked for before the crash may be the cause"
+        );
+        assert!(saved(&mut fixture).holds("A"));
+    }
+
+    #[test]
+    fn a_damaged_record_starts_the_wallpapers() {
+        let root = tempfile::Builder::new()
+            .prefix("wlr-desk-")
+            .tempdir_in(crate::memory_dir::root())
+            .unwrap();
+        let directory = root.path().join("memory");
+        drop(memory::Memory::open(&directory).unwrap());
+        let path = directory.join(crate::config::DESKTOP_FILE);
+        for bytes in ["", "{", r#"{"version":1,"score":"x"}"#, r#"{"version":7}"#] {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::write(&path, bytes).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let mut memory = memory::Memory::open(&directory).unwrap();
+            assert!(!memory.take_desktop().holds("A"), "{bytes:?}");
+        }
+    }
 }

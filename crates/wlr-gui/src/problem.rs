@@ -21,6 +21,7 @@ pub fn key(code: &ProblemCode) -> ErrorKey {
         ProblemCode::ObservationFailed => ErrorKey::ObservationFailed,
         ProblemCode::CleanupUnconfirmed => ErrorKey::CleanupUnconfirmed,
         ProblemCode::PreviousManagerUnconfirmed => ErrorKey::PreviousManagerUnconfirmed,
+        ProblemCode::DesktopEnded => ErrorKey::DesktopEnded,
         ProblemCode::RestartExhausted => ErrorKey::RestartExhausted,
         ProblemCode::RestartBlocked => ErrorKey::StartBlocked,
         ProblemCode::AudioDisabledAfterFailures => ErrorKey::AudioDisabled,
@@ -59,6 +60,9 @@ pub fn what(key: ErrorKey) -> &'static str {
         }
         ErrorKey::GpuLost => tr!(
             "The graphics card was reset twice while this wallpaper was running. It is stopped so that it does not disturb the desktop. The cause may be another wallpaper, a game or the driver."
+        ),
+        ErrorKey::DesktopEnded => tr!(
+            "The desktop ended several times in a row soon after wallpapers were started. They do not start by themselves now, so that you can log in. The cause may be something else, such as an update of the graphics driver."
         ),
         ErrorKey::GpuOutOfMemory => tr!("There was not enough video memory."),
         ErrorKey::LaunchFailed => tr!("The engine could not start the wallpaper process."),
@@ -152,7 +156,7 @@ mod tests {
 
     #[test]
     fn every_known_code_has_its_own_text() {
-        assert_eq!(ProblemCode::KNOWN.len(), 19);
+        assert_eq!(ProblemCode::KNOWN.len(), 20);
         assert_eq!(
             key(&ProblemCode::ResourceExhausted),
             ErrorKey::ResourceExhausted

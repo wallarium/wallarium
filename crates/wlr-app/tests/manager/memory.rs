@@ -28,7 +28,7 @@ pub(crate) struct Probe {
 }
 
 impl MemorySink for Probe {
-    fn write(&mut self, bytes: &[u8]) -> Result<Durability> {
+    fn write(&mut self, file: MemoryFile, bytes: &[u8]) -> Result<Durability> {
         let _ = self.entered.send(bytes.to_vec());
         let result = (|| {
             if let Some(release) = &self.release {
@@ -39,7 +39,7 @@ impl MemorySink for Probe {
             if std::mem::take(&mut self.fail_first) {
                 anyhow::bail!("injected write failure");
             }
-            self.store.write(bytes)
+            self.store.write(file, bytes)
         })();
         let _ = self.returned.send(());
         result
@@ -324,7 +324,7 @@ fn failed_registry_write_is_retried_at_close() {
 struct Panicking;
 
 impl MemorySink for Panicking {
-    fn write(&mut self, _: &[u8]) -> Result<Durability> {
+    fn write(&mut self, _: MemoryFile, _: &[u8]) -> Result<Durability> {
         panic!("injected writer panic");
     }
 }

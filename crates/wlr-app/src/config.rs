@@ -22,6 +22,9 @@ pub(crate) const MAX_BYTES: usize = 1 << 20;
 pub(crate) const STORE_VERSION: u64 = 6;
 pub(crate) const BOOT_STORE_FILE: &str = "manager.json";
 pub(crate) const OUTPUTS_FILE: &str = "outputs.json";
+/// Next to `outputs.json` (decision `manager/desktop-guard`).
+pub(crate) const DESKTOP_FILE: &str = "desktop.json";
+pub(crate) const DESKTOP_MAX_BYTES: usize = 64 * 1024;
 pub(crate) const TOPOLOGY_REFUSALS_FILE: &str = "topology-refusals.json";
 
 /// One saved failure of a boot Store with a non-empty diagnostic of at most 4096 bytes.
@@ -1277,6 +1280,9 @@ impl Store {
             OUTPUTS_FILE,
             crate::manager_runtime::output_registry::MAX_FILE_BYTES,
         )
+    }
+    pub(crate) fn replace_desktop(&self, bytes: &[u8]) -> Result<Durability> {
+        self.replace_entry(DESKTOP_FILE, bytes, DESKTOP_MAX_BYTES)
     }
     pub(crate) fn replace_outputs(&self, bytes: &[u8]) -> Result<Durability> {
         self.replace_entry(

@@ -19,16 +19,22 @@
 
 use std::{
     ffi::OsString,
-    io::{self, ErrorKind},
-    os::unix::{ffi::OsStrExt, fs::MetadataExt, net::UnixStream},
+    io::{self, ErrorKind, Read as _, Write as _},
+    os::{
+        fd::{AsFd as _, OwnedFd},
+        unix::{ffi::OsStrExt, fs::MetadataExt, net::UnixStream},
+    },
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
+use rustix::event::{PollFd, PollFlags};
 use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 use x11rb::reexports::x11rb_protocol::parse_display::{ConnectAddress, parse_display};
 
 use crate::backend::Backend;
+use crate::desktop_end::DesktopEnd;
 
 /// Least lifetime of a connection before the one after the next is made. A
 /// compositor that crashes right after every start must not turn its clients
@@ -166,6 +172,130 @@ impl Identity {
 #[must_use]
 pub fn display_server() -> Option<rustix::process::Pid> {
     DisplaySession::from_env().ok()?.server()
+}
+
+/// The display server of this session, held from the start of the service: it
+/// alone can tell how the desktop ended (decision `manager/desktop-guard`).
+pub struct DisplayWitness {
+    socket: Socket,
+    protocol: Protocol,
+    /// A pidfd of the process that listens.
+    server: OwnedFd,
+}
+
+impl DisplayWitness {
+    /// `None` when [`display_server`] is.
+    #[must_use]
+    pub fn of_session() -> Option<Self> {
+        Self::of(DisplaySession::from_env().ok()?)
+    }
+
+    fn of(session: DisplaySession) -> Option<Self> {
+        let pid = session.server()?;
+        let server = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).ok()?;
+        // Still the listener after the PID was pinned, not a later process.
+        let (_, again) = session.socket.connect().ok()?;
+        let (_, first) = session.first.as_ref()?;
+        if !again.is(*first) {
+            return None;
+        }
+        Some(Self {
+            socket: session.socket,
+            protocol: session.protocol,
+            server,
+        })
+    }
+
+    /// Asks the display server for a sign of life, without waiting for it.
+    #[must_use]
+    pub fn ask(self: &Arc<Self>) -> DisplayQuestion {
+        let asked = self.socket.stream().and_then(|mut stream| {
+            stream.set_nonblocking(true)?;
+            stream.write_all(match self.protocol {
+                Protocol::Wayland => &WAYLAND_SYNC,
+                Protocol::X11 { .. } => &X11_SETUP,
+            })?;
+            Ok(stream)
+        });
+        DisplayQuestion {
+            witness: Arc::clone(self),
+            // Nobody takes the question: only the end of the server can tell.
+            asked: asked.ok(),
+        }
+    }
+}
+
+/// `wl_display.sync` with a new callback: object 1, request 0, 12 bytes, object 2.
+const WAYLAND_SYNC: [u8; 12] = {
+    let words = [1u32, 12 << 16, 2];
+    let mut bytes = [0; 12];
+    let mut at = 0;
+    while at < 12 {
+        bytes[at] = words[at / 4].to_ne_bytes()[at % 4];
+        at += 1;
+    }
+    bytes
+};
+
+/// Connection setup of X11 without an authorization. An answer is all that is
+/// asked for, a refusal as good as any.
+const X11_SETUP: [u8; 12] = {
+    let version = 11u16.to_ne_bytes();
+    let order = if cfg!(target_endian = "big") {
+        b'B'
+    } else {
+        b'l'
+    };
+    [order, 0, version[0], version[1], 0, 0, 0, 0, 0, 0, 0, 0]
+};
+
+/// A sign of life that was asked for.
+pub struct DisplayQuestion {
+    witness: Arc<DisplayWitness>,
+    asked: Option<UnixStream>,
+}
+
+impl DisplayQuestion {
+    /// What became of the desktop, as far as it is known by `deadline`.
+    #[must_use]
+    pub fn answer(mut self, deadline: Instant) -> DesktopEnd {
+        loop {
+            // Not `IN`: the kernel keeps the status once the parent of the
+            // server has collected it, and says so by a hangup.
+            let mut fds = vec![PollFd::new(&self.witness.server, PollFlags::empty())];
+            fds.extend(
+                self.asked
+                    .as_ref()
+                    .map(|stream| PollFd::new(stream, PollFlags::IN)),
+            );
+            let left = deadline.saturating_duration_since(Instant::now());
+            let left = rustix::event::Timespec::try_from(left).ok();
+            match rustix::event::poll(&mut fds, left.as_ref()) {
+                Ok(0) => return DesktopEnd::Unknown,
+                Ok(_) => {}
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => return DesktopEnd::Unknown,
+            }
+            let ended = !fds[0].revents().is_empty();
+            if fds.get(1).is_some_and(|fd| !fd.revents().is_empty()) {
+                let answered = self
+                    .asked
+                    .take()
+                    .is_some_and(|mut stream| matches!(stream.read(&mut [0; 1]), Ok(1..)));
+                if answered {
+                    return DesktopEnd::Whole;
+                }
+                // It closed the connection without a word: it is on its way out.
+                continue;
+            }
+            if ended {
+                return wlr_process::foreign_exit::exit_status(self.witness.server.as_fd())
+                    .ok()
+                    .flatten()
+                    .map_or(DesktopEnd::Unknown, DesktopEnd::of);
+            }
+        }
+    }
 }
 
 /// Whether a failed connect says that nobody listens there.

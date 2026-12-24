@@ -58,6 +58,7 @@ fn problem_codes_are_kebab_case_and_distinct() {
         "observation-failed",
         "cleanup-unconfirmed",
         "previous-manager-unconfirmed",
+        "desktop-ended",
         "restart-exhausted",
         "restart-blocked",
         "audio-disabled-after-failures",

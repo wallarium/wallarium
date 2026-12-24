@@ -69,6 +69,7 @@ export global ErrorText {
         if key == 62 { return @tr("There is a mistake in the settings file, so the service changes nothing in it."); }
         if key == 63 { return @tr("The settings file is read-only."); }
         if key == 64 { return @tr("The wallpaper service did not find this wallpaper."); }
+        if key == 65 { return @tr("The desktop ended several times in a row soon after wallpapers were started. They do not start by themselves now, so that you can log in. The cause may be something else, such as an update of the graphics driver."); }
         return "";
     }
     public pure function forget-what(key: int) -> string {
@@ -141,6 +142,7 @@ export global ErrorText {
         if key == 62 { return @tr("“wallarium config check” explains every mistake. Correct the file and try again."); }
         if key == 63 { return @tr("Change the settings in the file itself."); }
         if key == 64 { return @tr("Check that its folder is still there and is a library folder in Settings, then choose the wallpaper again."); }
+        if key == 65 { return @tr("Press “Start” to try again, or choose another wallpaper."); }
         return "";
     }
 }
