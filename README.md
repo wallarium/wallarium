@@ -15,9 +15,6 @@ Wallarium is a live-wallpaper engine written in Rust on top of wgpu (Vulkan). It
 wallpapers you already own in [Wallpaper Engine](https://store.steampowered.com/app/431960/Wallpaper_Engine/)
 on Steam, straight from your Steam library, and comes with a picker window and a tray icon.
 
-- **Light on resources.** A 4K H.264 video across two monitors costs **8.5 % of one CPU core and
-  108 MiB**, against 64 % and about 500 MiB for linux-wallpaperengine on the same machine. Scenes use
-  about **half the CPU of Waywallen**. See [Performance](#performance), including where Wallarium loses.
 - **Your desktop, your distribution.** One engine for GNOME, KDE Plasma, Hyprland, Sway, niri and more, with
   ready-made packages for Ubuntu, Debian and Fedora and an archive that also runs on Arch. See
   [Supported systems](#supported-systems).
@@ -35,7 +32,48 @@ on Steam, straight from your Steam library, and comes with a picker window and a
 > Wallarium 0.1.0 is an early public release. It runs every day on its developer's desktop, but
 > expect rough edges: see [Known limitations](#known-limitations).
 
+## Why Wallarium
+
+**It draws the wallpaper its author made.** The fire in [DOOM Visualizer](https://steamcommunity.com/sharedfiles/filedetails/?id=1427088854)
+is out in silence and flares up with the music, as in Wallpaper Engine. In Waywallen 0.7.2 it also burns in silence.
+linux-wallpaperengine a0ddce5 draws no fire or sparks with the Wallpaper Engine files of 2026-12-24; with the particle shader from
+before that update it draws them, in silence too. We measured the response to sound, the pull and push of the mouse and the way sparks
+spread on Wallpaper Engine 2.7.3 itself. One difference is left here: under Rip & Tear our fire is thinner than the original's.
+
+![DOOM Visualizer in silence and with music in three players](docs/images/doom.jpg)
+
+**Heavy scenes stay smooth.** The same wallpaper at 2560×1440 on an RTX 4070 SUPER, limit 60 fps, measured on 2026-12-24:
+
+| Frames per second, average (worst second) | Silence | Bfg Division | Rip & Tear |
+|---|---:|---:|---:|
+| **Wallarium** | **60 (60)** | **57 (49)** | **55 (52)** |
+| Waywallen | 17 (17) | 16 (16) | 16 (16) |
+| linux-wallpaperengine, earlier particle shader | 5 (5) | 5 (5) | 5 (5) |
+| linux-wallpaperengine, current files: no particles drawn | 59 (60) | 59 (60) | 59 (59) |
+
+This costs more: with music Wallarium takes 2.3 times the CPU of Waywallen, 1.8 times its memory and three times the power, for 3.5 times
+the frames.
+
+**Light ones cost little.** The two ordinary scenes we measured take 3–4 % of one CPU core and about 145 MiB and are on the screen 0.3 s after
+the start. In Waywallen it is 17–18 %, 274–294 MiB and 2.7 s (measured a day earlier on the same computer).
+
+**Your wallpaper stays where it is.** If a new one does not start, the previous one stays and Wallarium says why. A wallpaper that crashes is
+started again by itself, and given up with a reason if it keeps crashing. If the desktop itself goes down twice within a minute of the
+wallpapers starting (up to four times on Linux kernels older than 6.15), they wait for you at the next login instead of starting.
+
+**One settings file.** Your settings live in `~/.config/wallarium/config.toml`. Edit it in any editor and the service and the open window
+follow; `wallarium config check` names the line of a mistake. Copy the file to another computer, and the wallpapers that are in Steam
+there too come up the same way.
+
+**It says what it cannot draw.** A wallpaper that needs something Wallarium does not support is refused with the reason; the few features
+it ignores instead are [listed](docs/user/features.md).
+
+**Where the others are better.** linux-wallpaperengine opens black_clock slightly faster and is a single program with no service to run.
+Waywallen takes wallpapers from sources beyond Steam and sends more frames of black_clock without the 60 fps limit. All numbers,
+including the ones we lose: [Performance](#performance) and [benchmarks](docs/user/benchmarks.md).
+
 ## Supported systems
+
 
 | | |
 |---|---|
@@ -168,39 +206,38 @@ Desktops, distributions and graphics cards: [Supported systems](#supported-syste
 
 ![The same five wallpapers in three players](docs/images/comparison.jpg)
 
-Measured on 2026-12-23 with Wallarium 0.1.0 against the newest [Waywallen](https://github.com/waywallen/waywallen) (0.7.2, Wallpaper
-Engine plugin 0.4.3) and [linux-wallpaperengine](https://github.com/Almamu/linux-wallpaperengine) (git a0ddce5):
-two scenes, one 4K video and two web pages, limited to 60 fps, on an RTX 4070 SUPER with a 180 Hz monitor. The
-other two were measured in the morning, the final Wallarium build in the evening.
+Wallarium (build c5393f25, on the way from 0.1.0 to the next version) was measured on 2026-12-24, the newest
+[Waywallen](https://github.com/waywallen/waywallen) (0.7.2, Wallpaper Engine plugin 0.4.3) and
+[linux-wallpaperengine](https://github.com/Almamu/linux-wallpaperengine) (git a0ddce5) on 2026-12-23: two scenes, one 4K video and two
+web pages, limited to 60 fps, on an RTX 4070 SUPER with a 180 Hz monitor. Waywallen was run again on one scene on the 24th to
+check that the days compare: CPU and board power were within 5 %, memory, frames and start the same.
 
 **Wallarium is ahead of Waywallen in start time and memory on all five wallpapers**, and level with it on much of
 the rest. linux-wallpaperengine opens black_clock faster, but costs more on nearly everything else.
 
 | One monitor, warm caches | Wallarium | Waywallen | linux-wallpaperengine |
 |---|---:|---:|---:|
-| First picture: scenes / video, s | **0.3 / 0.7** | 2.7 / 2.6 | 0.5 / 0.8 |
-| First picture: black_clock / Hexagon New, s | 0.8 / **2.3** | 3.1 / 4.6 | **0.7** / black screen |
-| Memory: scenes / video, MiB | **140–144 / 235** | 274–294 / 309 | 227–233 / 430 |
-| Memory: black_clock / Hexagon New, MiB | **628 / 619** | 703 / 691 | 735 / black screen |
-| CPU: scenes / video, % of a core | **3–4 / 2** | 17–18 / 3 | 24–29 / 23 |
+| First picture: scenes / video, s | **0.3 / 0.6** | 2.7 / 2.6 | 0.5 / 0.8 |
+| First picture: black_clock / Hexagon New, s | 0.8 / **2.1** | 3.1 / 4.6 | **0.7** / black screen |
+| Memory: scenes / video, MiB | **142–146 / 235** | 274–294 / 309 | 227–233 / 430 |
+| Memory: black_clock / Hexagon New, MiB | **594 / 592** | 703 / 691 | 735 / black screen |
+| CPU: scenes / video, % of a core | **3–4** / 2 | 17–18 / 3 | 24–29 / 23 |
 
 **Level**
 
-- **Power for video:** +1.3 W over idle against +1.9 W in Waywallen; the gap is smaller than the spread of idle itself.
-- **Hexagon New against Waywallen:** power (+46 and +47 W), CPU (123 and 124 % of a core), frames (30 a second in both)
-  and energy per frame.
-- **black_clock against Waywallen:** 39 different frames a second in both; Waywallen sends 50 a second and Wallarium 40,
-  because it sends one only when the page changes. Power is level too: +7 and +10 W, with
-  overlapping ranges.
-- **Power for Abstract Landscape** against linux-wallpaperengine: +7 W each. Waywallen adds 9 W; on the Knight scene
-  Wallarium adds 2 W and the other two 6–7 W.
+- **Hexagon New against Waywallen:** power (+46–54 and +47 W over idle), CPU (123 and 124 % of a core) and frames (29–30 and 31 a second).
+- **Different frames of black_clock:** 39 a second in Wallarium and Waywallen; Waywallen sends 50 and Wallarium 39, because it sends one only
+  when the page changes.
+- **Power for the two scenes** against Waywallen: +8–9 W each on Abstract Landscape, +5–6 and +5–8 W on Knight.
 
 **Behind**
 
-- **black_clock appears later** than in linux-wallpaperengine: 0.8 s against 0.7 s (0.84 against 0.70–0.75).
-- **Without the 60 fps limit** Waywallen sends more frames of black_clock: 162 a second against 113–114.
-- **niri works slightly harder** with Wallarium than with Waywallen on Abstract Landscape: 4.2 % of a core against 3.5–3.9 %
-  (measured in the morning with build 605db64, see the method).
+- **Power for the video and black_clock:** +5 W and +13 W over idle against +2 W and +10 W in Waywallen. The idle differed between the two
+  days, and when the new build and 0.1.0 ran black_clock in turns, their power differed by less than the spread of the runs; see the
+  [benchmarks](docs/user/benchmarks.md#board-power-the-build-or-the-evening).
+- **black_clock appears later** than in linux-wallpaperengine: 0.80 s against 0.70–0.75 s.
+- **Without the 60 fps limit** Waywallen sends more frames of black_clock: 162 a second against 112–113.
+- **niri works slightly harder** with Wallarium than with Waywallen on the two scenes: 4.4–4.9 % of a core against 3.5–3.9 %.
 
 **linux-wallpaperengine draws both scenes incorrectly**, so its numbers there are for less work:
 
@@ -209,13 +246,14 @@ the rest. linux-wallpaperengine opens black_clock faster, but costs more on near
 - **Knight** has no readable clock: it is drawn tiny at the bottom, lost among the flowers, instead of at the top.
 - **Hexagon New** is a black screen.
 
-Even so, on a real monitor Wallarium runs these scenes with less than two thirds of its memory, about an eighth of its CPU load and no
-more power. linux-wallpaperengine also redraws the 30 fps video 60 times a second, which is extra work. The video in all three
+Even so, on a real monitor Wallarium runs these scenes with less than two thirds of its memory and about an eighth of its CPU load.
+Only the power for Abstract Landscape is higher: +8–9 W against +7 W, for the full colour cycle.
+linux-wallpaperengine also redraws the 30 fps video 60 times a second, which is extra work. The video in all three
 matches the file.
 
 **Two monitors** were tested on virtual outputs only: no real second screen was driven, so take those numbers as a guide.
-They are from an earlier build of the same day (605db64). Scenes added the least power in Wallarium there too; Hexagon New ran at 29 and
-30 fps in Wallarium and Waywallen, and at 27 and 30 next to a scene on the other monitor, with overlapping ranges.
+Scenes added the least power in Wallarium there too; Hexagon New ran at 25–30 fps in Wallarium and 30 in Waywallen, and at 21–31 and 30
+next to a scene on the other monitor, with overlapping ranges.
 
 All numbers and the method: [docs/user/benchmarks.md](docs/user/benchmarks.md).
 
@@ -230,8 +268,8 @@ All numbers and the method: [docs/user/benchmarks.md](docs/user/benchmarks.md).
   [this scene](https://steamcommunity.com/sharedfiles/filedetails/?id=946001349) do not appear (nor do they in
   linux-wallpaperengine); and in niri, with the `place-within-backdrop` rule that keeps the wallpaper visible in the
   overview, the wallpaper does not get the mouse. Wallarium draws the sparks and gets the mouse with that rule too.
-- **Wallarium** starts sooner than Waywallen and takes less memory than both, and comes with a picker, a tray, a service that
-  restores your wallpapers, and power policies.
+- **Wallarium** starts sooner than Waywallen and, on the five wallpapers above, takes less memory than both. It comes with a picker, a tray,
+  a service that restores your wallpapers, and power policies.
 
 ## Known limitations
 
