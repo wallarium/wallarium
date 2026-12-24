@@ -276,7 +276,7 @@ pub fn resolve_project_with(
             next = base(dependency).ok_or_else(|| {
                 invalid(
                     "project.json",
-                    "dependency is not in the explicit local allowlist",
+                    "the wallpaper this preset is made for is not on this computer",
                 )
             })?;
             chain.push((dependency.to_owned(), next.clone()));

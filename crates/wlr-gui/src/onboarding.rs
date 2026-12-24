@@ -5,13 +5,12 @@
 //! Plain logic without the toolkit; the window (`wallarium-picker`, module
 //! `onboarding_ui`) shows it. Behaviour: `docs/behavior/app.md`, «Первый запуск».
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use wlr_control::protocol::{Request, Status};
 use wlr_host_env::steam::SteamLibraries;
 
 use crate::{
-    assign::{self, ApplyChoice, AssignError, Content},
+    assign::ApplyChoice,
     catalog::{
         compat::Compat,
         project::{ContentRating, ProjectType},
@@ -326,35 +325,13 @@ pub fn unchecked_candidates(
     found
 }
 
-/// What «Set» on the last step applies: `entry` alone on `output`,
-/// independent, with the assets of the found (or chosen) library.
-pub fn first_wallpaper(
-    entry: &CatalogEntry,
-    output: &str,
-    assets: Option<&Path>,
-    content: Option<Content>,
-) -> ApplyChoice {
+/// What «Set» on the last step applies: `entry` alone on `output`.
+pub fn first_wallpaper(entry: &CatalogEntry, output: &str) -> ApplyChoice {
     ApplyChoice {
         project: entry.dir.clone(),
         preset: None,
-        dependencies: Vec::new(),
-        assets: assets.map(Path::to_path_buf),
         outputs: vec![output.to_owned()],
-        content,
     }
-}
-
-/// The request «Set» sends: built like any apply from the current status
-/// (`set-assignment` when the manager has it).
-///
-/// # Errors
-///
-/// As [`assign::apply_request`].
-pub fn first_wallpaper_request(
-    status: Option<&Status>,
-    choice: &ApplyChoice,
-) -> Result<Request, AssignError> {
-    assign::apply_request(status, choice)
 }
 
 /// A place the wizard puts the keyboard focus itself (decision
@@ -430,6 +407,7 @@ pub fn focus_on_open(step: Step, sources: usize, assets_found: bool) -> FocusSto
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::Path;
 
     use wlr_host_env::steam::{Source, SourceKind, discover};
 
@@ -539,18 +517,13 @@ mod tests {
     #[test]
     fn the_wizard_waits_for_its_own_terminal_outcome() {
         use crate::apply_truth::{Feedback, Kind, Notice, Sent, Transaction};
-        use wlr_control::protocol::{Assignment, OutputAssignments, TransactionPhase};
+        use wlr_control::protocol::{Assignment, TransactionPhase};
 
-        let request = Request::SetAssignment {
-            assignments: OutputAssignments::new(vec![Assignment::new("DP-1", "/w/first")]).unwrap(),
-            expected_assignment: None,
-            wallpapers: std::collections::BTreeMap::new(),
-        };
+        let sent = Sent::wanted(&[Assignment::new("DP-1", "/w/first")]);
         for phase in [TransactionPhase::Failed, TransactionPhase::Committed] {
             let mut wizard = Wizard::new();
             wizard.go(Step::FirstWallpaper);
             let mut feedback = Feedback::default();
-            let sent = Sent::of(&request).unwrap();
             let label = "First → DP-1";
             let batch = feedback.begin(label.into(), Kind::FirstWallpaper, sent.outputs().cloned());
             for notice in feedback.accepted_in(batch, &sent, 11) {
@@ -660,46 +633,6 @@ mod tests {
             .map(title)
             .collect();
         assert_eq!(ask, ["unchecked"]);
-    }
-
-    #[test]
-    fn set_builds_set_assignment_with_the_found_assets() {
-        let home = TempDir::new();
-        let steam = home.path().join("Steam");
-        fs::create_dir_all(steam.join("steamapps/common/wallpaper_engine/assets/materials"))
-            .expect("mkdir");
-        let workshop = steam.join("steamapps/workshop/content/431960");
-        project(
-            &workshop,
-            "111",
-            r#"{"title":"A","type":"scene","preview":"preview.jpg"}"#,
-        );
-        let found = discover(std::slice::from_ref(&steam));
-        let entries = scan::scan(&found.sources, &[]).entries;
-        let entry = &entries[0];
-        let content = Some(Content {
-            pointer: true,
-            fit: crate::fit::Takes::Uninspected,
-        });
-        let choice = first_wallpaper(entry, "HDMI-A-1", found.assets.as_deref(), content);
-        // A new user: no assignment yet.
-        let assignment = crate::test_support::single(first_wallpaper_request(None, &choice));
-        assert_eq!(assignment.output, "HDMI-A-1");
-        assert_eq!(assignment.project, entry.dir);
-        assert_eq!(assignment.assets, found.assets);
-        assert!(assignment.assets.is_some());
-        assert_eq!(assignment.preset, None);
-        assert!(
-            first_wallpaper_request(
-                None,
-                &ApplyChoice {
-                    outputs: Vec::new(),
-                    ..choice
-                }
-            )
-            .is_err(),
-            "no monitor, no request"
-        );
     }
 
     /// Tab past «Next» goes to the close button, Shift+Tab before the close

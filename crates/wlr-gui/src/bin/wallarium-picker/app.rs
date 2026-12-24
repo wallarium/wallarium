@@ -6,7 +6,7 @@
 
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
     time::{Duration, Instant},
@@ -14,9 +14,9 @@ use std::{
 
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use wlr_control::protocol::{
-    ApplyMode, Assignment, DesktopMode, Inspect, ManagerPower, ManagerSettings, OutputInfo,
-    OutputSet, PlaybackRateSupport, PropertyValue, RecentWallpapers, Reply, Request, Status,
-    Target, TransactionPhase,
+    ApplyMode, Assignment, DesktopMode, Inspect, Keys, ManagerSettings, OutputInfo, OutputSet,
+    PlaybackRateSupport, PropertyValue, RecentWallpapers, Reply, Request, SettingsChange, Status,
+    Target, TransactionPhase, WallpaperChange,
 };
 use wlr_gui::{
     apply_truth::{self, EarlyFailures, Feedback, Kind, Notice, Sent},
@@ -31,6 +31,7 @@ use wlr_gui::{
         scan::{self, CatalogEntry},
         search,
     },
+    change::{self, Edit},
     errors::{self, ErrorKey},
     i18n::{self, LanguageChoice},
     inflight::{Gate, Start},
@@ -44,6 +45,7 @@ use wlr_gui::{
     problem,
     prop_reset::{self, Reset},
     properties::{self, Property, PropertyKind},
+    refusals::Refusals,
     rejected,
     save_errors::{SaveErrors, UserFile},
     settings_keeper::{self, Keeper, News, Seen, Trouble},
@@ -53,7 +55,7 @@ use wlr_gui::{
 use wlr_host_env::steam::{Source, SourceKind, SteamLibraries};
 
 use crate::{
-    AppWindow, Backend, CardData, CardGridData, DetailsData, MonitorData, RejectedData,
+    AppWindow, Backend, CardData, CardGridData, DetailsData, MonitorData, Refused, RejectedData,
     ServiceBackend, SourceRow, ToastData,
     frame_stats::FrameStats,
     media::{self, FrameReady, Player, ThumbPool, ThumbReady},
@@ -64,12 +66,16 @@ use crate::{
 mod a11y_ui;
 #[path = "knobs_ui.rs"]
 mod knobs_ui;
+#[path = "manager_edits.rs"]
+mod manager_edits;
 #[path = "onboarding_ui.rs"]
 mod onboarding_ui;
 #[path = "rate_ui.rs"]
 mod rate_ui;
 #[path = "sound_ui.rs"]
 mod sound_ui;
+
+use manager_edits::{ManagerEdit, ManagerEdits, recent_keep};
 
 /// Map box used for monitor rectangles; Slint scales the fractions.
 const MAP_WIDTH: f32 = 1000.0;
@@ -172,12 +178,14 @@ pub enum Pending {
     },
     DesktopPolicy,
     Property,
+    /// A value shown while its control is dragged; the release saves it.
+    Preview,
     /// Re-read the selected wallpaper's effective values on success.
     Reset {
         project: PathBuf,
     },
     Preset,
-    /// `set-wallpaper-audio` of the wallpaper `key` (the details panel's
+    /// A change of the sound of the wallpaper `key` (the details panel's
     /// «Sound»); its sender sends the next edit on the reply.
     WallpaperAudio {
         key: PathBuf,
@@ -193,6 +201,19 @@ pub enum Pending {
 }
 
 impl Pending {
+    /// Whether it follows one control that the user has just moved.
+    fn is_one_control(&self) -> bool {
+        matches!(
+            self,
+            Self::Property
+                | Self::Knob { .. }
+                | Self::WallpaperAudio { .. }
+                | Self::ManagerSwitch
+                | Self::GlobalSettings
+                | Self::DesktopPolicy
+        )
+    }
+
     fn watch_label(&self) -> Option<(&str, Kind)> {
         match self {
             Self::Apply { label } => Some((label, Kind::Wallpaper)),
@@ -291,9 +312,7 @@ enum CommandScope {
 impl CommandScope {
     fn for_request(request: &Request, generation: Option<Generation>) -> Option<Self> {
         match request {
-            Request::SetAssignment { .. }
-            | Request::SetSettings { .. }
-            | Request::SetWallpaperAudio { .. } => generation.map(Self::Subscription),
+            Request::Change(_) => generation.map(Self::Subscription),
             _ => Some(Self::Independent),
         }
     }
@@ -301,7 +320,7 @@ impl CommandScope {
 
 struct DoneState<'a> {
     pending: &'a mut HashMap<Ticket, PendingRequest>,
-    manager_edit: Option<Ticket>,
+    is_manager_edit: bool,
     monitor_actions: &'a mut Gate<Ticket>,
     forget_confirm: &'a mut ForgetConfirm,
     forget_deadline: Instant,
@@ -327,7 +346,7 @@ impl DoneState<'_> {
                 read_forget_status,
             );
         }
-        if self.manager_edit == Some(ticket) && !is_current_generation() {
+        if self.is_manager_edit && !is_current_generation() {
             // The watcher has already lost the subscription. Offline settles the queue.
             return None;
         }
@@ -372,22 +391,15 @@ fn apply_block_reason(
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum FormFailure {
-    Refilled,
-    ReloadKnob,
-    Unchanged,
-}
-
 impl PendingRequest {
     fn new(
         action: Pending,
-        request: &Request,
+        wanted: Option<Sent>,
         views: &[OutputView],
         feedback: &mut Feedback,
     ) -> Self {
         let watch = action.watch_label().and_then(|(label, kind)| {
-            let sent = Sent::of(request)?;
+            let sent = wanted?;
             let connected = sent
                 .outputs()
                 .filter(|name| views.iter().any(|v| &v.name == *name && v.is_connected()))
@@ -403,8 +415,11 @@ impl PendingRequest {
     }
 
     fn failure_toast(&self, failure: &Failure, online: bool) -> Option<CommandToast<'_>> {
-        if matches!(self.action, Pending::Forget { .. })
-            || sound_ui::quiet_failure(&self.action, failure)
+        // The release asks again, and its answer is the one that counts.
+        let dragged =
+            matches!(self.action, Pending::Preview) && failure.kind == FailureKind::Refused;
+        if dragged
+            || matches!(self.action, Pending::Forget { .. })
             || (self.disconnected.is_some()
                 && !matches!(
                     failure.kind,
@@ -440,7 +455,12 @@ impl PendingRequest {
             return Vec::new();
         }
         match result {
-            Ok(Reply::Accepted { revision, .. }) => feedback.accepted_in(*batch, sent, *revision),
+            Ok(Reply::Changed {
+                revision,
+                outputs,
+                status,
+                ..
+            }) => feedback.changed_in(*batch, sent, outputs, *revision, status),
             Err(Failure {
                 kind: FailureKind::Pending { revision },
                 ..
@@ -452,227 +472,22 @@ impl PendingRequest {
         }
     }
 
-    /// A conflict refills the affected form with the manager's current assignment.
-    fn form_failure(
-        &self,
-        failure: &Failure,
-        form: &mut wlr_gui::precondition::Form,
-        status: Option<&Status>,
-    ) -> FormFailure {
-        let (Pending::Settings { .. } | Pending::Knob { .. }, Some((_, sent))) =
-            (&self.action, &self.watch)
-        else {
-            return FormFailure::Unchanged;
-        };
-        let outputs: Vec<_> = sent.outputs().map(String::as_str).collect();
-        if form.on_failure(failure, &outputs, status) {
-            FormFailure::Refilled
-        } else if matches!(self.action, Pending::Knob { .. })
-            && failure.code != Some(wlr_control::protocol::ErrorCode::Conflict)
-            && form.contains_outputs(&outputs)
-        {
-            FormFailure::ReloadKnob
-        } else {
-            FormFailure::Unchanged
-        }
+    /// Whether the panel has to show again what is there: a knob moved at once,
+    /// and its change did not go through.
+    fn takes_knob_back(&self, form: &wlr_gui::precondition::Form) -> bool {
+        matches!((&self.action, &self.watch), (Pending::Knob { .. }, Some((_, sent)))
+            if form.contains_outputs(sent.outputs()))
     }
-}
-
-enum ManagerEdit {
-    Power(ManagerPower),
-    SharedProcesses(bool),
-    Pointer(bool),
-    /// `manager.recent.keep`.
-    Recent(u32),
-}
-
-impl ManagerEdit {
-    fn apply(&self, settings: &mut ManagerSettings) {
-        match self {
-            Self::Power(power) => settings.power = Some(power.clone()),
-            Self::SharedProcesses(on) => {
-                settings.shared_processes = (!*on).then_some(false);
-            }
-            Self::Pointer(on) => {
-                settings.pointer = (!*on).then_some(false);
-            }
-            Self::Recent(keep) => {
-                let recent = RecentWallpapers {
-                    keep: (*keep != RecentWallpapers::DEFAULT_KEEP).then_some(*keep),
-                    ..settings.recent.unwrap_or_default()
-                };
-                settings.recent = (recent != RecentWallpapers::default()).then_some(recent);
-            }
-        }
-    }
-
-    fn request(&self, current: &ManagerSettings) -> Request {
-        let mut manager = current.clone();
-        self.apply(&mut manager);
-        Request::SetSettings { manager }
-    }
-
-    fn already_shown(&self, settings: &ManagerSettings) -> bool {
-        match self {
-            Self::Power(power) => {
-                let defaults = ManagerPower::default();
-                let shown = view::global_fields_of(settings.power.as_ref().unwrap_or(&defaults));
-                *power == view::global_power_from(&shown)
-            }
-            Self::SharedProcesses(on) => *on == settings.shared_processes_or_default(),
-            Self::Pointer(on) => *on == settings.pointer_or_default(),
-            Self::Recent(keep) => *keep == recent_keep(settings),
-        }
-    }
-}
-
-/// How many recent wallpapers `settings` keep ready.
-fn recent_keep(settings: &ManagerSettings) -> u32 {
-    settings.recent.unwrap_or_default().keep_or_default()
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum ManagerEditLoss {
-    Unsent,
-    Unknown,
-    UnknownWithUnsent,
-}
-
-#[derive(Default)]
-struct ManagerEditQueue {
-    edits: VecDeque<ManagerEdit>,
-    in_flight: Option<Ticket>,
-    /// The front edit stays in the settings view until this wait ends.
-    awaiting_status: Option<ManagerEditWait>,
-}
-
-struct ManagerEditWait {
-    ticket: Ticket,
-    revision: u64,
-    phase: ManagerEditWaitPhase,
-}
-
-enum ManagerEditWaitPhase {
-    Waiting(Instant),
-    Due,
-    Reading,
 }
 
 enum PendingStatus {
     Apply(apply_truth::Batch),
-    ManagerEdit(Ticket),
     Forget { requested_at: Instant },
 }
 
 enum ForgetStatusSource {
     Subscription,
     Read { requested_at: Instant },
-}
-
-impl ManagerEditQueue {
-    fn effective_settings(&self, current: &ManagerSettings) -> ManagerSettings {
-        settings_with_edits(current, &self.edits)
-    }
-
-    fn enqueue(&mut self, edit: ManagerEdit, current: &ManagerSettings) {
-        let mut keep_front = self.in_flight.is_some() || self.awaiting_status.is_some();
-        self.edits.retain(|queued| {
-            std::mem::take(&mut keep_front)
-                || std::mem::discriminant(queued) != std::mem::discriminant(&edit)
-        });
-        if !edit.already_shown(&self.effective_settings(current)) {
-            self.edits.push_back(edit);
-        }
-    }
-
-    fn next_request(
-        &mut self,
-        status: Option<&Status>,
-        now: Instant,
-    ) -> Option<(Request, Pending)> {
-        // Each request replaces the whole section, so wait for the status to
-        // include a pending save before using it as the base for the next edit.
-        if self.in_flight.is_some() {
-            return None;
-        }
-        let status = status?;
-        if let Some(wait) = &mut self.awaiting_status {
-            if status.revision < wait.revision {
-                if matches!(wait.phase, ManagerEditWaitPhase::Waiting(deadline) if now >= deadline)
-                {
-                    wait.phase = ManagerEditWaitPhase::Due;
-                }
-                return None;
-            }
-            self.awaiting_status = None;
-            self.edits.pop_front();
-        }
-        let edit = self.edits.front()?;
-        let request = edit.request(&status.settings);
-        let pending = match edit {
-            ManagerEdit::Power(_) => Pending::GlobalSettings,
-            ManagerEdit::SharedProcesses(_) | ManagerEdit::Pointer(_) | ManagerEdit::Recent(_) => {
-                Pending::ManagerSwitch
-            }
-        };
-        Some((request, pending))
-    }
-
-    fn complete(&mut self, ticket: Ticket, result: &Result<Reply, Failure>, now: Instant) -> bool {
-        if self.in_flight != Some(ticket) {
-            return false;
-        }
-        self.in_flight = None;
-        if let Err(Failure {
-            kind: FailureKind::Pending { revision },
-            ..
-        }) = result
-        {
-            self.awaiting_status = Some(ManagerEditWait {
-                ticket,
-                revision: *revision,
-                phase: ManagerEditWaitPhase::Waiting(now + MANAGER_EDIT_PENDING_LIMIT),
-            });
-        } else {
-            self.edits.pop_front();
-        }
-        true
-    }
-
-    fn start_status_read(&mut self) -> Option<Ticket> {
-        let wait = self.awaiting_status.as_mut()?;
-        if !matches!(wait.phase, ManagerEditWaitPhase::Due) {
-            return None;
-        }
-        wait.phase = ManagerEditWaitPhase::Reading;
-        Some(wait.ticket)
-    }
-
-    fn finish_status_read(&mut self, ticket: Ticket) -> Option<ManagerEditLoss> {
-        // A sufficient snapshot already advanced the queue through next_request.
-        let wait = self.awaiting_status.as_ref()?;
-        if wait.ticket != ticket || !matches!(wait.phase, ManagerEditWaitPhase::Reading) {
-            return None;
-        }
-        self.discard_edits()
-    }
-
-    fn disconnected(&mut self) -> Option<ManagerEditLoss> {
-        self.discard_edits()
-    }
-
-    fn discard_edits(&mut self) -> Option<ManagerEditLoss> {
-        let sent = self.in_flight.take().is_some() || self.awaiting_status.is_some();
-        self.awaiting_status = None;
-        let loss = match (sent, self.edits.len()) {
-            (_, 0) => None,
-            (false, _) => Some(ManagerEditLoss::Unsent),
-            (true, 1) => Some(ManagerEditLoss::Unknown),
-            (true, _) => Some(ManagerEditLoss::UnknownWithUnsent),
-        };
-        self.edits.clear();
-        loss
-    }
 }
 
 struct AssignedDetails {
@@ -698,7 +513,7 @@ enum LaunchTarget {
 enum LaunchInspection {
     Needed,
     Pending(Ticket),
-    Ready(assign::Content),
+    Ready,
 }
 
 impl LaunchApply {
@@ -764,7 +579,7 @@ impl LaunchApply {
         ) {
             return true;
         }
-        self.inspection = LaunchInspection::Ready(assign::Content::of(inspect));
+        self.inspection = LaunchInspection::Ready;
         false
     }
 }
@@ -937,7 +752,9 @@ pub struct App {
     pending: HashMap<Ticket, PendingRequest>,
     /// Fresh status reads started by accepted-pending deadlines.
     pending_status: HashMap<Ticket, PendingStatus>,
-    manager_edits: ManagerEditQueue,
+    manager_edits: ManagerEdits,
+    /// Settings the service did not take, for the notes beside them.
+    refusals: Rc<RefCell<Refusals>>,
     applying: bool,
 
     // Details.
@@ -952,10 +769,9 @@ pub struct App {
     // Monitors page.
     monitor_index: usize,
     /// What the settings fields were filled with, and the assignment they
-    /// are based on (`expected_assignment` of the save).
+    /// are based on ([`wlr_gui::precondition`]).
     form: wlr_gui::precondition::Form,
     /// Placements dropped by a change to a wallpaper without placement.
-    fit_memory: wlr_gui::fit::Memory,
     /// Refresh rate (mHz) of the monitor whose settings are edited, for the
     /// frame-rate prognosis.
     lead_refresh_mhz: Option<u32>,
@@ -981,8 +797,6 @@ pub struct App {
     forget_confirm: ForgetConfirm,
     forget_status_timer: Timer,
 
-    /// The «Speed of effects» card (see `rate_ui`).
-    rate: rate_ui::RateUi,
     /// The colored sliders of several checked monitors (see `knobs_ui`).
     knobs: knobs_ui::KnobsUi,
 
@@ -994,7 +808,7 @@ impl App {
     /// Creates the controller, wires callbacks and starts background work.
     pub fn install(window: &AppWindow, options: Options) -> anyhow::Result<()> {
         let cache_dir = wlr_gui::paths::cache_dir();
-        let settings_path = settings_keeper::file();
+        let settings_path = wlr_gui::paths::settings_file();
         let seen = settings_path.as_deref().map(Seen::now);
         let home = wlr_gui::paths::home();
         let prefs = seen
@@ -1067,6 +881,7 @@ impl App {
         apply_language(prefs.language.resolve());
         backend.set_tags(view::strings([backend.get_all_tags_label()]));
 
+        let refusals = Rc::<RefCell<Refusals>>::default();
         let app = App {
             window: window.as_weak(),
             frame_stats: FrameStats::install(window),
@@ -1123,7 +938,8 @@ impl App {
             inspecting: None,
             pending: HashMap::new(),
             pending_status: HashMap::new(),
-            manager_edits: ManagerEditQueue::default(),
+            manager_edits: ManagerEdits::default(),
+            refusals: Rc::clone(&refusals),
             applying: false,
             props: Vec::new(),
             typing: None,
@@ -1132,7 +948,6 @@ impl App {
             sound: sound_ui::SoundUi::default(),
             monitor_index: 0,
             form: wlr_gui::precondition::Form::default(),
-            fit_memory: wlr_gui::fit::Memory::default(),
             lead_refresh_mhz: None,
             settings_busy: false,
             demo: options.demo,
@@ -1146,7 +961,6 @@ impl App {
             monitor_actions: Gate::default(),
             forget_confirm: ForgetConfirm::default(),
             forget_status_timer: Timer::default(),
-            rate: rate_ui::RateUi::default(),
             knobs: knobs_ui::KnobsUi::default(),
             toast_stack: toasts::Stack::new(MAX_TOASTS),
             toasts,
@@ -1191,6 +1005,9 @@ impl App {
         app.borrow_mut().keep_settings();
         app.borrow_mut().say_lost_settings();
         knobs_ui::wire(window);
+        window
+            .global::<Refused>()
+            .on_text(move |place, _| refusals.borrow().at(&place).into());
         App::start_scan(&app.borrow());
         Ok(())
     }
@@ -1566,6 +1383,8 @@ impl App {
         if !changed {
             return;
         }
+        // Another wallpaper may have an option of the same name.
+        self.show_refusals(Refusals::default());
         self.sync_selected_player();
         // Rows come only from the manager's schema (decision `gui/properties-from-inspect-schema`); until
         // `inspect` answers the panel says why it is empty.
@@ -2348,23 +2167,32 @@ impl App {
             )
         });
         let checked = self.checked();
-        let reset_mixed_slots = force || !has || !self.form.is_for(&checked);
+        let same_form = self.form.is_for(&checked) && !force;
+        if !same_form {
+            self.show_refusals(Refusals::default());
+        }
+        let reset_mixed_slots = !same_form || !has;
         if reset_mixed_slots {
             self.reset_knob_mixed_lines();
         }
-        if self
-            .form
-            .keeps_edits_for(&checked, dirty || knob_pending, force, settings.is_some())
-        {
+        if same_form && has && knob_pending {
             self.refresh_settings_reconfiguring();
             self.refresh_knobs();
             return;
         }
+        // What the user has not applied yet stays; the other fields follow.
+        let kept = self
+            .edited_settings()
+            .filter(|_| same_form && has && dirty)
+            .map(|edited| {
+                let changed = self.form.changed_fields(&edited, &self.still_mixed());
+                (edited, changed)
+            });
         match current_name {
             Some(_) => self.form.fill(self.status.as_ref(), &checked),
             None => self.form.clear(),
         }
-        self.fill_fields(reset_mixed_slots);
+        self.fill_fields(reset_mixed_slots, kept.as_ref());
     }
 
     fn refresh_pointer_available(&mut self) {
@@ -2413,15 +2241,27 @@ impl App {
         }
     }
 
-    /// Sets the edit fields to what the form was filled with.
-    fn fill_fields(&mut self, reset_mixed_slots: bool) {
+    /// Sets the edit fields to what the form was filled with, but for the
+    /// fields of `kept`, which the user has changed and not applied.
+    fn fill_fields(
+        &mut self,
+        reset_mixed_slots: bool,
+        kept: Option<&(Settings, BTreeSet<wlr_gui::multi_edit::Field>)>,
+    ) {
         self.refresh_settings_reconfiguring();
-        let s = self.form.loaded().cloned().unwrap_or_default();
+        let mut s = self.form.loaded().cloned().unwrap_or_default();
+        if let Some((edited, changed)) = kept {
+            s = wlr_gui::multi_edit::merged(&s, edited, changed);
+        }
         let mut f = view::fields_of(&s);
         // A field that differs between the checked monitors picks no value:
         // segments and lists choose none, sliders and switches say «different».
         use wlr_gui::multi_edit::{Field, values_line};
-        let mixed = self.form.mixed().clone();
+        let mut mixed = self.form.mixed().clone();
+        if let Some((_, changed)) = kept {
+            mixed.retain(|field| !changed.contains(field));
+        }
+        let dirty = kept.is_some_and(|_| self.form.changed(&s, &mixed));
         let own = self.form.own();
         let values = |field: Field, previous: SharedString| {
             if mixed.contains(&field) {
@@ -2435,16 +2275,17 @@ impl App {
         if mixed.contains(&Field::Presentation) {
             f.presentation = -1;
         }
-        if policy_modes_differ(own, |s| &s.occluded) {
+        if mixed.contains(&Field::Occluded) && policy_modes_differ(own, |s| &s.occluded) {
             f.occluded.0 = -1;
         }
-        if policy_modes_differ(own, |s| &s.fullscreen) {
+        if mixed.contains(&Field::Fullscreen) && policy_modes_differ(own, |s| &s.fullscreen) {
             f.fullscreen.0 = -1;
         }
         if mixed.contains(&Field::Fit) {
             f.fit.0 = -1;
         }
-        let modes_differ = own.windows(2).any(|w| w[0].1.fps_mode != w[1].1.fps_mode);
+        let modes_differ = mixed.contains(&Field::FrameRate)
+            && own.windows(2).any(|w| w[0].1.fps_mode != w[1].1.fps_mode);
         self.backend(|b| {
             b.set_mixed_frame(mixed.contains(&Field::FrameRate));
             b.set_mixed_frame_mode(modes_differ);
@@ -2474,7 +2315,7 @@ impl App {
             b.set_edit_fs_mode(f.fullscreen.0);
             b.set_edit_fs_fps(f.fullscreen.1);
             b.set_edit_fit(f.fit.0);
-            b.set_settings_dirty(false);
+            b.set_settings_dirty(dirty);
         });
         self.refresh_expected();
         self.refresh_knobs();
@@ -2592,8 +2433,8 @@ impl App {
                 self.monitor_pointer_inspects.clear();
                 let notices = disconnect_requests(&mut self.pending, &mut self.feedback);
                 self.pending_status.clear();
-                if let Some(loss) = self.manager_edits.disconnected() {
-                    self.manager_edit_loss(loss);
+                if self.manager_edits.disconnected() {
+                    self.toast(2, 43, "", "");
                 }
                 for notice in notices {
                     self.notice(notice);
@@ -2629,9 +2470,6 @@ impl App {
             LinkEvent::StatusRead { ticket, status, .. } => {
                 match self.pending_status.remove(&ticket) {
                     Some(PendingStatus::Apply(batch)) => self.on_pending_status(batch, status),
-                    Some(PendingStatus::ManagerEdit(edit)) => {
-                        self.on_manager_edit_status(edit, status)
-                    }
                     Some(PendingStatus::Forget { requested_at }) => {
                         let updated = status.is_some_and(|status| {
                             self.on_status(status, Some(ForgetStatusSource::Read { requested_at }))
@@ -2829,14 +2667,64 @@ impl App {
         }
     }
 
-    /// Queues a command. Snapshot-based writes require a subscription generation.
+    /// Asks the service for what the user wants, and for the `own` settings of the
+    /// chosen wallpaper. `None`: nothing was sent, also when all of it is there
+    /// already.
+    fn ask(&mut self, edit: &Edit, own: Vec<WallpaperChange>, action: Pending) -> Option<Ticket> {
+        let mut change = match edit.change(|dir| self.wallpaper_name(dir)) {
+            Ok(change) => change,
+            Err(error) => {
+                self.error_toast(15, ErrorKey::Other, &error.to_string());
+                return None;
+            }
+        };
+        change.wallpapers.extend(own);
+        if change.is_empty() {
+            return None;
+        }
+        let wanted = Sent::wanted(edit.assignments());
+        self.send_wanted(Request::Change(change), Some(wanted), action)
+    }
+
+    /// What the settings file calls the wallpaper in `dir`: one of the library,
+    /// or one the service shows.
+    fn wallpaper_name(&self, dir: &Path) -> Option<String> {
+        let entry = self.entries.iter().find(|entry| entry.dir == dir);
+        entry.and_then(|entry| entry.name.clone()).or_else(|| {
+            let status = self.status.as_ref()?;
+            let shown = status.outputs.iter().find(|output| {
+                let desired = output.desired.as_ref();
+                desired.is_some_and(|desired| assign::shown_dir(desired) == dir)
+            });
+            let sound = || status.wallpapers.iter().find(|sound| sound.key == dir);
+            shown
+                .and_then(|output| output.wallpaper.clone())
+                .or_else(|| sound()?.name.clone())
+        })
+    }
+
+    /// Queues a command.
     fn send(&mut self, request: Request, action: Pending) -> Option<Ticket> {
+        self.send_wanted(request, None, action)
+    }
+
+    /// Queues a command whose outcome on the monitors of `wanted` is watched:
+    /// that takes a subscription.
+    fn send_wanted(
+        &mut self,
+        request: Request,
+        wanted: Option<Sent>,
+        action: Pending,
+    ) -> Option<Ticket> {
         if self.status.is_none() && matches!(action, Pending::FirstWallpaper { .. }) {
             return None;
         }
+        if matches!(request, Request::Change(_)) {
+            self.show_refusals(Refusals::default());
+        }
         let link = self.link.as_ref()?;
         let scope = CommandScope::for_request(&request, self.generation)?;
-        let pending = PendingRequest::new(action, &request, &self.views, &mut self.feedback);
+        let pending = PendingRequest::new(action, wanted, &self.views, &mut self.feedback);
         if let (Pending::FirstWallpaper { .. }, Some((batch, _))) =
             (&pending.action, &pending.watch)
         {
@@ -2849,6 +2737,31 @@ impl App {
         self.pending.insert(ticket, pending);
         self.refresh_applying();
         Some(ticket)
+    }
+
+    /// The refused control shows again what the wallpaper has. Without a note at
+    /// it, the wallpaper has other properties now and is asked again.
+    fn take_property_back(&mut self, noted: bool) {
+        let known = self.assigned_details.as_ref().filter(|_| noted);
+        if let Some(inspect) = known.and_then(AssignedDetails::ready) {
+            self.props = properties::from_schemas(&inspect.properties);
+        } else {
+            self.assigned_details = None;
+            self.inspect_selected();
+        }
+        self.refresh_details();
+    }
+
+    /// Notes beside the settings that were not taken.
+    fn show_refusals(&self, refusals: Refusals) {
+        if *self.refusals.borrow() == refusals {
+            return;
+        }
+        self.refusals.replace(refusals);
+        if let Some(window) = self.window() {
+            let refused = window.global::<Refused>();
+            refused.set_turn(refused.get_turn().wrapping_add(1));
+        }
     }
 
     fn on_status(&mut self, status: Status, forget_source: Option<ForgetStatusSource>) -> bool {
@@ -2927,8 +2840,8 @@ impl App {
         if hotplug && let Some(link) = &self.link {
             link.refresh_outputs();
         }
-        if self.manager_edits.awaiting_status.is_some() {
-            self.dispatch_manager_edit();
+        if let Some(status) = &self.status {
+            self.manager_edits.seen(status.revision);
         }
         true
     }
@@ -2996,7 +2909,7 @@ impl App {
         let mut read_forget_status = false;
         let done = DoneState {
             pending: &mut self.pending,
-            manager_edit: self.manager_edits.in_flight,
+            is_manager_edit: self.manager_edits.contains(ticket),
             monitor_actions: &mut self.monitor_actions,
             forget_confirm: &mut self.forget_confirm,
             forget_deadline: Instant::now() + MANAGER_EDIT_PENDING_LIMIT,
@@ -3047,15 +2960,13 @@ impl App {
             self.toast(1, code, arg, "");
             failure_toast = None;
         }
-        let settings_changed = self.manager_edits.complete(ticket, &result, Instant::now());
+        let settings_changed = self.manager_edits.done(ticket, &result);
         if matches!(action, Pending::Settings { .. }) {
             self.settings_busy = false;
             self.backend(|b| b.set_settings_busy(false));
         }
         if let Ok(
-            Reply::Accepted { status, .. }
-            | Reply::Status(status)
-            | Reply::WallpaperAudio { status, .. },
+            Reply::Accepted { status, .. } | Reply::Changed { status, .. } | Reply::Status(status),
         ) = &result
         {
             self.receive_status(status.clone());
@@ -3100,10 +3011,6 @@ impl App {
             self.schedule_pending_check(*batch);
         }
         self.refresh_wizard();
-        if settings_changed {
-            self.dispatch_manager_edit();
-            self.schedule_manager_edit_check();
-        }
         if let Pending::WallpaperAudio { key } = action {
             self.sound_done(key, &result);
         }
@@ -3128,7 +3035,7 @@ impl App {
                 Pending::DesktopPolicy => self.toast(1, 8, "", ""),
                 Pending::Preset => self.toast(1, 21, "", ""),
                 Pending::GlobalSettings => self.toast(1, 22, "", ""),
-                Pending::Property | Pending::WallpaperAudio { .. } => {}
+                Pending::Property | Pending::Preview | Pending::WallpaperAudio { .. } => {}
                 // `applied` without a new revision (nothing to drop) and
                 // `reprepared` are both success: re-read what applies now.
                 Pending::Reset { project } => {
@@ -3147,10 +3054,18 @@ impl App {
                 let Some(CommandToast::Error { code, error }) = failure_toast else {
                     return;
                 };
-                match pending.form_failure(&failure, &mut self.form, self.status.as_ref()) {
-                    FormFailure::Refilled => self.fill_fields(false),
-                    FormFailure::ReloadKnob => self.load_monitor_settings(false),
-                    FormFailure::Unchanged => {}
+                let refusals = Refusals::of(&failure.refused);
+                // One control was moved, and the reason stands beside it.
+                let said = refusals.covers(&failure.refused) && pending.action.is_one_control();
+                self.show_refusals(refusals);
+                if pending.takes_knob_back(&self.form) {
+                    self.load_monitor_settings(false);
+                }
+                if matches!(pending.action, Pending::Property) {
+                    self.take_property_back(said);
+                }
+                if said {
+                    return;
                 }
                 self.error_toast(code, error, &failure.message);
             }
@@ -3169,86 +3084,46 @@ impl App {
             .map(|v| v.name.clone())
             .collect();
         let label = format!("{} → {}", entry.meta.title, outputs.join(", "));
-        let content = self
-            .selected_inspection(&entry.dir)
-            .map(assign::Content::of);
-        let choice = ApplyChoice::of(entry, self.assets(), outputs, content);
-        Some((choice, label))
+        Some((ApplyChoice::of(entry, outputs), label))
     }
 
     /// Applies the selected wallpaper using the current connection's monitor status.
     pub fn apply(&mut self) {
-        self.apply_with_content(None);
-    }
-
-    fn apply_with_content(&mut self, checked: Option<assign::Content>) {
         if !self.online || self.applying {
             return;
         }
         let Some(status) = self.status.as_ref() else {
             return;
         };
-        let Some((mut choice, label)) = self.apply_choice() else {
+        let Some((choice, label)) = self.apply_choice() else {
             return;
         };
-        if checked.is_some() {
-            choice.content = checked;
-        }
-        match assign::apply_request(Some(status), &choice) {
-            Ok(mut request) => {
-                let takes = choice.content.map(|c| c.fit).unwrap_or_default();
-                self.fit_memory.settle(Some(status), takes, &mut request);
-                self.fit_rate(&mut request, &choice);
-                self.apply_typed(&mut request, &choice.outputs);
+        match assign::apply(Some(status), &choice) {
+            Ok(edit) => {
+                let mut own = self.typed_for_apply();
                 // Sound set before the wallpaper is on a monitor goes with it
                 // (decision `gui/wallpaper-sound-in-details-panel`).
-                if let Some((key, settings)) = self.sound_draft_for_apply(&choice.project)
-                    && let Request::SetAssignment { wallpapers, .. } = &mut request
-                {
-                    wallpapers.insert(key, settings);
-                }
+                own.extend(self.sound_draft_for_apply(&choice.project));
                 // One request for every monitor: one "applied" once all the
                 // connected ones show it.
-                self.send(request, Pending::Apply { label });
+                self.ask(&edit, own, Pending::Apply { label });
             }
             Err(error) => self.error_toast(15, errors::assign_key(&error), &error.to_string()),
         }
     }
 
-    /// Puts a value typed but not yet accepted into `request`, for the monitors
-    /// that already show the wallpaper. The others that show it get the value
-    /// on its own, as after Enter.
-    fn apply_typed(&mut self, request: &mut Request, chosen: &[String]) {
+    /// The value typed and not yet accepted, for the monitors that show the
+    /// wallpaper: it goes with "Apply".
+    fn typed_for_apply(&mut self) -> Vec<WallpaperChange> {
         let was_typing = self.typing.is_some();
-        if let Some((name, wire)) = self.take_typed() {
-            let (mut shown, mut others) = (BTreeSet::new(), Vec::new());
-            for target in self.property_targets() {
-                if chosen.iter().any(|output| output == target.output()) {
-                    shown.insert(target.output().to_owned());
-                } else {
-                    others.push(target);
-                }
-            }
-            assign::edit_assignments(request, |assignment| {
-                if shown.contains(&assignment.output) {
-                    assignment.properties.insert(name.clone(), wire.clone());
-                }
-            });
-            if let Some(outputs) = output_set(&others) {
-                self.send(
-                    Request::SetProperty {
-                        outputs,
-                        values: BTreeMap::from([(name, wire)]),
-                        mode: ApplyMode::Commit,
-                    },
-                    Pending::Property,
-                );
-            }
-        }
+        let change = self
+            .take_typed()
+            .and_then(|(name, value)| self.properties_change(&name, &value));
         if was_typing {
             self.refresh_details();
             self.focus_grid();
         }
+        change.map(|change| change.wallpapers).unwrap_or_default()
     }
 
     pub fn toggle_monitor(&mut self, name: &str) {
@@ -3392,13 +3267,19 @@ impl App {
         if !self.online {
             return;
         }
-        if let Some(outputs) = output_set(&targets) {
-            let request = Request::SetProperty {
-                outputs,
-                values: BTreeMap::from([(name.to_owned(), wire)]),
-                mode,
-            };
-            self.send(request, Pending::Property);
+        match mode {
+            ApplyMode::Commit => {
+                if let Some(change) = self.properties_change(name, &wire) {
+                    self.send(Request::Change(change), Pending::Property);
+                }
+            }
+            ApplyMode::Preview => {
+                if let Some(outputs) = output_set(&targets) {
+                    let values = BTreeMap::from([(name.to_owned(), wire)]);
+                    let request = Request::PreviewProperties { outputs, values };
+                    self.send(request, Pending::Preview);
+                }
+            }
         }
         // Conditions may show or hide other properties.
         let values = properties::values_by_name(&self.props);
@@ -3409,6 +3290,32 @@ impl App {
             .collect();
         if visible_before != visible_after || mode == ApplyMode::Commit {
             self.refresh_details();
+        }
+    }
+
+    /// One value of a property for the monitors that show the selected wallpaper.
+    fn properties_change(
+        &mut self,
+        name: &str,
+        value: &wlr_control::protocol::PropertyValue,
+    ) -> Option<SettingsChange> {
+        let value = wlr_config::property_key(value)?;
+        self.own_values(|_| Keys::from([(name.to_owned(), value.clone())]))
+    }
+
+    /// `values` of the selected wallpaper where it is shown; `None`: nothing to
+    /// change.
+    fn own_values(&mut self, values: impl Fn(&[&Assignment]) -> Keys) -> Option<SettingsChange> {
+        let targets = self.property_targets();
+        let outputs: Vec<_> = targets.iter().map(|t| t.output().to_owned()).collect();
+        let name_of = |dir: &Path| self.wallpaper_name(dir);
+        let change = change::properties_on(self.status.as_ref()?, &outputs, values, name_of);
+        match change {
+            Ok(change) => (!change.is_empty()).then_some(change),
+            Err(error) => {
+                self.error_toast(15, ErrorKey::Other, &error.to_string());
+                None
+            }
         }
     }
 
@@ -3431,17 +3338,11 @@ impl App {
         let Some(entry) = self.selected.and_then(|i| self.entries.get(i)) else {
             return;
         };
-        let outputs: Vec<String> = self
-            .property_targets()
-            .iter()
-            .map(|t| t.output().to_owned())
-            .collect();
-        let Some(request) = prop_reset::reset_request(&outputs, reset) else {
-            return;
-        };
         let project = entry.dir.clone();
         self.typing = None;
-        self.send(request, Pending::Reset { project });
+        if let Some(change) = self.own_values(|shown| prop_reset::dropped(shown, reset)) {
+            self.send(Request::Change(change), Pending::Reset { project });
+        }
     }
 
     pub fn preset_chosen(&mut self, index: i32) {
@@ -3454,17 +3355,18 @@ impl App {
             .and_then(|i| i.checked_sub(1))
             .and_then(|i| presets.get(i))
             .map(|&i| self.entries[i].dir.clone());
-        let targets = self.preset_targets(entry_index);
+        let choice = ApplyChoice {
+            project: self.entries[entry_index].dir.clone(),
+            preset,
+            outputs: self
+                .preset_targets(entry_index)
+                .iter()
+                .map(|target| target.output().to_owned())
+                .collect(),
+        };
         self.typing = None;
-        if let Some(outputs) = output_set(&targets) {
-            self.send(
-                Request::SelectPreset {
-                    outputs,
-                    preset,
-                    mode: ApplyMode::Commit,
-                },
-                Pending::Preset,
-            );
+        if let Ok(edit) = assign::apply(self.status.as_ref(), &choice) {
+            self.ask(&edit, Vec::new(), Pending::Preset);
         }
     }
 
@@ -3472,7 +3374,7 @@ impl App {
         let settings = self
             .status
             .as_ref()
-            .map(|s| self.manager_edits.effective_settings(&s.settings));
+            .map(|s| self.manager_edits.over(&s.settings));
         self.backend(|b| {
             b.set_shared_processes(
                 settings
@@ -3507,79 +3409,23 @@ impl App {
         });
     }
 
-    fn queue_manager_edit(&mut self, edit: ManagerEdit) {
+    fn change_manager(&mut self, edit: ManagerEdit) {
         let Some(status) = self.status.as_ref().filter(|_| self.online) else {
             return;
         };
-        self.manager_edits.enqueue(edit, &status.settings);
-        self.refresh_manager_settings();
-        self.dispatch_manager_edit();
-    }
-
-    fn dispatch_manager_edit(&mut self) {
-        let was_waiting = self.manager_edits.awaiting_status.is_some();
-        let next = self
-            .manager_edits
-            .next_request(self.status.as_ref(), Instant::now());
-        if was_waiting && self.manager_edits.awaiting_status.is_none() {
-            self.refresh_manager_settings();
-        }
-        if let Some((request, pending)) = next {
-            self.manager_edits.in_flight = self.send(request, pending);
-        }
-        if let Some(edit) = self.manager_edits.start_status_read() {
-            if let Some(link) = &self.link {
-                self.pending_status
-                    .insert(link.refresh_status(), PendingStatus::ManagerEdit(edit));
-            } else {
-                self.on_manager_edit_status(edit, None);
+        let change = edit.change(&self.manager_edits.over(&status.settings));
+        let action = match edit {
+            ManagerEdit::Power(_) => Pending::GlobalSettings,
+            ManagerEdit::SharedProcesses(_) | ManagerEdit::Pointer(_) | ManagerEdit::Recent(_) => {
+                Pending::ManagerSwitch
             }
-        }
-    }
-
-    fn on_manager_edit_status(&mut self, edit: Ticket, status: Option<Status>) {
-        if let Some(status) = status {
-            self.on_status(status, None);
-        }
-        if let Some(loss) = self.manager_edits.finish_status_read(edit) {
-            self.refresh_manager_settings();
-            self.manager_edit_loss(loss);
-        }
-    }
-
-    fn manager_edit_loss(&mut self, loss: ManagerEditLoss) {
-        let code = match loss {
-            ManagerEditLoss::Unsent => 42,
-            ManagerEditLoss::Unknown => 43,
-            ManagerEditLoss::UnknownWithUnsent => 44,
         };
-        self.toast(2, code, "", "");
-    }
-
-    fn schedule_manager_edit_check(&self) {
-        let Some(wait) = &self.manager_edits.awaiting_status else {
-            return;
-        };
-        let ManagerEditWaitPhase::Waiting(deadline) = wait.phase else {
-            return;
-        };
-        let ticket = wait.ticket;
-        Timer::single_shot(
-            deadline.saturating_duration_since(Instant::now()),
-            move || {
-                with_app(move |app| {
-                    if app
-                        .manager_edits
-                        .awaiting_status
-                        .as_ref()
-                        .is_some_and(|wait| wait.ticket == ticket)
-                    {
-                        app.dispatch_manager_edit();
-                        app.schedule_manager_edit_check();
-                    }
-                });
-            },
-        );
+        if !change.is_empty()
+            && let Some(ticket) = self.send(Request::Change(change), action)
+        {
+            self.manager_edits.sent(ticket, edit);
+        }
+        self.refresh_manager_settings();
     }
 
     /// Sends the machine-wide power policies edited on the settings page.
@@ -3592,7 +3438,7 @@ impl App {
         }) else {
             return;
         };
-        self.queue_manager_edit(ManagerEdit::Power(view::global_power_from(&fields)));
+        self.change_manager(ManagerEdit::Power(view::global_power_from(&fields)));
     }
 
     /// A click on a monitor: only it is checked, the panel sets it up.
@@ -3648,17 +3494,10 @@ impl App {
             .collect::<Vec<_>>()
             .join(", ");
         match knobs::settings_command(self.status.as_ref(), &edits, self.form.bases()) {
-            Ok(request) => {
-                // The user chose the placement here: nothing to bring back.
-                for (name, edited) in &edits {
-                    let before = self.form.own().iter().find(|(n, _)| n == name);
-                    if before.is_some_and(|(_, own)| own.fit != edited.fit) {
-                        self.fit_memory.forget(name);
-                    }
-                }
-                self.settings_busy = true;
-                self.backend(|b| b.set_settings_busy(true));
-                self.send(request, Pending::Settings { output });
+            Ok(edit) => {
+                let sent = self.ask(&edit, Vec::new(), Pending::Settings { output });
+                self.settings_busy = sent.is_some();
+                self.backend(|b| b.set_settings_busy(sent.is_some()));
             }
             Err(error) => self.error_toast(15, errors::assign_key(&error), &error.to_string()),
         }
@@ -3731,12 +3570,12 @@ impl App {
 
     /// «One process for identical wallpapers» switched on the settings page.
     pub fn shared_processes_changed(&mut self, on: bool) {
-        self.queue_manager_edit(ManagerEdit::SharedProcesses(on));
+        self.change_manager(ManagerEdit::SharedProcesses(on));
     }
 
     /// «Wallpapers react to the mouse» switched on the settings page.
     pub fn pointer_enabled_changed(&mut self, on: bool) {
-        self.queue_manager_edit(ManagerEdit::Pointer(on));
+        self.change_manager(ManagerEdit::Pointer(on));
     }
 
     /// A number of «Recent wallpapers kept ready» chosen on the settings page.
@@ -3744,13 +3583,13 @@ impl App {
         let Some(shown) = self
             .status
             .as_ref()
-            .map(|status| self.manager_edits.effective_settings(&status.settings))
+            .map(|status| self.manager_edits.over(&status.settings))
         else {
             return;
         };
         let choices = wlr_gui::limits::recent_choices(recent_keep(&shown));
         if let Some(keep) = usize::try_from(index).ok().and_then(|i| choices.get(i)) {
-            self.queue_manager_edit(ManagerEdit::Recent(*keep));
+            self.change_manager(ManagerEdit::Recent(*keep));
         }
     }
 
@@ -4110,14 +3949,14 @@ impl App {
                 }
             }
             LaunchInspection::Pending(_) => {}
-            LaunchInspection::Ready(content) => {
+            LaunchInspection::Ready => {
                 let all_monitors = apply.all_monitors;
                 self.pending_apply = None;
                 self.select_launch_entry(entry);
                 if all_monitors {
                     self.select_all_monitors();
                 }
-                self.apply_with_content(Some(content));
+                self.apply();
             }
         }
     }
@@ -4207,6 +4046,10 @@ impl App {
                 kind: Kind::Settings,
                 label,
             } => self.toast(1, 28, &label, ""),
+            Notice::NotFound { output, wallpaper } => {
+                let wallpaper = wallpaper.unwrap_or_default();
+                self.push_toast(2, 27, ErrorKey::WallpaperNotFound, &output, &wallpaper);
+            }
             Notice::NotStarted {
                 output,
                 message,
@@ -4464,6 +4307,18 @@ fn current_link_event(current: Option<Generation>, event: &LinkEvent) -> bool {
     }
 }
 
+/// Whether the rules that save power act at all.
+fn automatic_rules(mode: DesktopMode) -> Request {
+    let automatic = match mode {
+        DesktopMode::Off => serde_json::Value::Bool(false),
+        DesktopMode::Auto => serde_json::Value::Null,
+    };
+    Request::Change(SettingsChange {
+        power: Keys::from([("automatic".to_owned(), automatic)]),
+        ..SettingsChange::default()
+    })
+}
+
 fn queue_monitor_command(
     gate: &mut Gate<Ticket>,
     online: bool,
@@ -4502,17 +4357,6 @@ fn sync_monitor_actions(
         }
         b.set_forget_asking(dialog.is_some());
     }
-}
-
-fn settings_with_edits<'a>(
-    current: &ManagerSettings,
-    edits: impl IntoIterator<Item = &'a ManagerEdit>,
-) -> ManagerSettings {
-    let mut settings = current.clone();
-    for edit in edits {
-        edit.apply(&mut settings);
-    }
-    settings
 }
 
 fn inspected_assignment<'a>(views: &'a [OutputView], project: &Path) -> Option<&'a Assignment> {
@@ -4691,9 +4535,7 @@ fn wire_callbacks(window: &AppWindow) {
         } else {
             DesktopMode::Off
         };
-        with_app(move |app| {
-            app.monitor_command(Request::DesktopPolicy { mode }, Pending::DesktopPolicy)
-        });
+        with_app(move |app| app.monitor_command(automatic_rules(mode), Pending::DesktopPolicy));
     });
     b.on_add_folder(|| with_app(App::add_folder));
     b.on_remove_folder(|path| with_app(move |app| app.remove_folder(&path)));
@@ -4841,9 +4683,17 @@ mod card_grid_tests {
 mod tests {
     use super::*;
     use wlr_control::protocol::{
-        DesktopPolicyStatus, OutputStatus, PowerPolicy, ProjectKind, PropertySchema, RejectedCode,
+        DesktopPolicyStatus, OutputStatus, ProjectKind, PropertySchema, RejectedCode,
         SharedSupport, Support, Verdict, WallpaperCapabilities,
     };
+
+    fn wanted(outputs: &[&str], project: &str) -> Sent {
+        let assignments: Vec<_> = outputs
+            .iter()
+            .map(|output| Assignment::new(*output, project))
+            .collect();
+        Sent::wanted(&assignments)
+    }
 
     #[test]
     fn apply_stays_blocked_until_the_first_status_after_reconnect() {
@@ -4866,8 +4716,8 @@ mod tests {
             );
         }
         assert_eq!(
-            ErrorKey::Conflict.without_browser_package(),
-            ErrorKey::Conflict
+            ErrorKey::ConfigInvalid.without_browser_package(),
+            ErrorKey::ConfigInvalid
         );
     }
 
@@ -4878,8 +4728,7 @@ mod tests {
             code: None,
             rejection: None,
             message: "manager did not reply".into(),
-            current: None,
-            audio: None,
+            refused: Vec::new(),
         };
         let pending = PendingRequest {
             action: Pending::Stop,
@@ -4914,6 +4763,29 @@ mod tests {
         );
     }
 
+    /// A dragged control asks many times; the release says what came of it.
+    #[test]
+    fn a_refused_preview_is_silent_until_the_release() {
+        let failure = |kind| Failure {
+            kind,
+            code: Some(wlr_control::protocol::ErrorCode::PropertyRejected),
+            rejection: Some(wlr_control::protocol::RejectionCode::NotSupported),
+            message: String::new(),
+            refused: Vec::new(),
+        };
+        let toast = |action, kind| {
+            let pending = PendingRequest {
+                action,
+                watch: None,
+                disconnected: None,
+            };
+            pending.failure_toast(&failure(kind), true).is_some()
+        };
+        assert!(!toast(Pending::Preview, FailureKind::Refused));
+        assert!(toast(Pending::Preview, FailureKind::NotRunning));
+        assert!(toast(Pending::Property, FailureKind::Refused));
+    }
+
     #[test]
     fn accepted_pending_apply_keeps_apply_blocked_and_shows_info() {
         use wlr_control::{client::ClientError, protocol::ErrorCode};
@@ -4933,20 +4805,12 @@ mod tests {
             info: None,
             status: Some(stale.outputs[0].clone()),
         }];
-        let request = Request::SetAssignment {
-            assignments: wlr_control::protocol::OutputAssignments::new(vec![Assignment::new(
-                OUTPUT, "/w/new",
-            )])
-            .unwrap(),
-            expected_assignment: Some(BTreeMap::from([(OUTPUT.into(), Some(old))])),
-            wallpapers: BTreeMap::new(),
-        };
         let begin = |feedback: &mut Feedback| {
             PendingRequest::new(
                 Pending::Apply {
                     label: LABEL.into(),
                 },
-                &request,
+                Some(wanted(&[OUTPUT], "/w/new")),
                 &views,
                 feedback,
             )
@@ -5013,17 +4877,16 @@ mod tests {
         let finished = begin(&mut feedback);
         let refused = Failure {
             kind: FailureKind::Refused,
-            code: Some(ErrorCode::Conflict),
+            code: Some(ErrorCode::ConfigInvalid),
             rejection: None,
             message: "the assignment changed".into(),
-            current: None,
-            audio: None,
+            refused: Vec::new(),
         };
         assert_eq!(
             command_failure_toast(&refused, &finished, true),
             CommandToast::Error {
                 code: 10,
-                error: ErrorKey::Conflict
+                error: ErrorKey::ConfigInvalid
             }
         );
         assert!(
@@ -5040,19 +4903,11 @@ mod tests {
         let label = "New wallpaper → DP-1";
         let mut feedback = Feedback::default();
         let batch = feedback.begin(label.into(), Kind::Wallpaper, ["DP-1".into()]);
-        let request = Request::SetAssignment {
-            assignments: wlr_control::protocol::OutputAssignments::new(vec![Assignment::new(
-                "DP-1", "/w/new",
-            )])
-            .unwrap(),
-            expected_assignment: None,
-            wallpapers: BTreeMap::new(),
-        };
         let pending_request = PendingRequest {
             action: Pending::Apply {
                 label: label.into(),
             },
-            watch: Some((batch, Sent::of(&request).unwrap())),
+            watch: Some((batch, wanted(&["DP-1"], "/w/new"))),
             disconnected: None,
         };
         let failure = Failure::from(wlr_control::client::ClientError::AcceptedPending {
@@ -5083,19 +4938,11 @@ mod tests {
     }
 
     fn pending_apply(views: &[OutputView], feedback: &mut Feedback) -> PendingRequest {
-        let request = Request::SetAssignment {
-            assignments: wlr_control::protocol::OutputAssignments::new(vec![Assignment::new(
-                "DP-1", "/w/new",
-            )])
-            .unwrap(),
-            expected_assignment: None,
-            wallpapers: BTreeMap::new(),
-        };
         PendingRequest::new(
             Pending::Apply {
                 label: "New wallpaper → DP-1".into(),
             },
-            &request,
+            Some(wanted(&["DP-1"], "/w/new")),
             views,
             feedback,
         )
@@ -5103,7 +4950,7 @@ mod tests {
 
     #[test]
     fn assignment_needs_its_subscription_and_displays_a_late_unavailable_result() {
-        let request = Request::set_assignment(Assignment::new("DP-1", "/w/new")).unwrap();
+        let request = Request::Change(wlr_control::protocol::SettingsChange::default());
         let generation = Generation(7);
         assert_eq!(
             CommandScope::for_request(&request, Some(generation)),
@@ -5121,8 +4968,7 @@ mod tests {
             code: None,
             rejection: None,
             message: "the wallpaper service closed the connection".into(),
-            current: None,
-            audio: None,
+            refused: Vec::new(),
         };
         assert_eq!(
             finished.failure_toast(&failure, true),
@@ -5140,18 +4986,14 @@ mod tests {
     }
 
     #[test]
-    fn wallpaper_audio_needs_its_subscription() {
-        let request = Request::SetWallpaperAudio {
-            wallpaper: "/w/new".into(),
-            audio: wlr_control::protocol::WallpaperAudio::default(),
-            expected_audio: Some(wlr_control::protocol::WallpaperAudio::default()),
-        };
+    fn a_change_needs_its_subscription_and_a_pause_does_not() {
         let generation = Generation(7);
+        let change = Request::Change(SettingsChange::default());
         assert_eq!(
-            CommandScope::for_request(&request, Some(generation)),
+            CommandScope::for_request(&change, Some(generation)),
             Some(CommandScope::Subscription(generation))
         );
-        assert_eq!(CommandScope::for_request(&request, None), None);
+        assert_eq!(CommandScope::for_request(&change, None), None);
         assert_eq!(
             CommandScope::for_request(&Request::Pause { outputs: None }, None),
             Some(CommandScope::Independent)
@@ -5174,20 +5016,11 @@ mod tests {
         };
         let views = [view("DP-1"), view("DP-2")];
         let label = "New wallpaper → DP-1, DP-2";
-        let request = Request::SetAssignment {
-            assignments: wlr_control::protocol::OutputAssignments::new(vec![
-                Assignment::new("DP-1", "/w/new"),
-                Assignment::new("DP-2", "/w/new"),
-            ])
-            .unwrap(),
-            expected_assignment: None,
-            wallpapers: BTreeMap::new(),
-        };
         let apply = PendingRequest::new(
             Pending::Apply {
                 label: label.into(),
             },
-            &request,
+            Some(wanted(&["DP-1", "DP-2"], "/w/new")),
             &views,
             &mut feedback,
         );
@@ -5386,93 +5219,29 @@ mod tests {
         }
     }
 
+    /// A knob moves at once; the panel takes it back when its change fails. What
+    /// waits for «Apply» stays.
     #[test]
-    fn a_sent_settings_or_knob_edit_uses_the_conflict_base_on_the_next_edit() {
-        use wlr_control::protocol::ErrorCode;
-        use wlr_gui::{multi_knob::Change, precondition::Form};
-
-        const OUTPUT: &str = "DP-1";
-        let old = Assignment::new(OUTPUT, "/w/old");
-        let mut current = Assignment::new(OUTPUT, "/w/current");
-        current.preset = Some("/w/current-preset".into());
-        let mut stale = status(11);
-        stale.outputs.push(OutputStatus {
-            name: OUTPUT.into(),
+    fn only_a_knob_is_taken_back_when_its_change_fails() {
+        let mut current = status(11);
+        current.outputs.push(OutputStatus {
+            name: "DP-1".into(),
             connected: true,
-            desired: Some(old.clone()),
+            desired: Some(Assignment::new("DP-1", "/w/a")),
             ..OutputStatus::default()
         });
-        let views = [OutputView {
-            name: OUTPUT.into(),
-            info: None,
-            status: Some(stale.outputs[0].clone()),
-        }];
-        let failure = Failure {
-            kind: FailureKind::Refused,
-            code: Some(ErrorCode::Conflict),
-            rejection: None,
-            message: "the assignment changed".into(),
-            current: Some(Box::new(current.clone())),
-            audio: None,
-        };
-
-        for action in [
-            Pending::Settings {
-                output: OUTPUT.into(),
-            },
-            Pending::Knob {
-                output: OUTPUT.into(),
-            },
+        let mut form = wlr_gui::precondition::Form::default();
+        form.fill(Some(&current), &["DP-1".into()]);
+        let mut feedback = Feedback::default();
+        let output = || "DP-1".to_owned();
+        for (action, outputs, back) in [
+            (Pending::Knob { output: output() }, ["DP-1"], true),
+            (Pending::Knob { output: output() }, ["DP-2"], false),
+            (Pending::Settings { output: output() }, ["DP-1"], false),
         ] {
-            let is_knob = matches!(action, Pending::Knob { .. });
-            let edit = |form: &mut Form, fps: u32| {
-                if is_knob {
-                    let kind = knobs::Kind::FrameRate;
-                    let changes = [Change {
-                        monitor: OUTPUT.into(),
-                        value: f64::from(fps),
-                    }];
-                    let sources = knobs::sources_of(form, |_| None, |_| 100);
-                    let request =
-                        knobs::command(kind, &changes, &sources, Some(&stale), form.bases())
-                            .unwrap();
-                    form.committed(&knobs::edits(kind, &changes, &sources), &request);
-                    request
-                } else {
-                    let edited = Settings {
-                        fps,
-                        ..form.loaded().unwrap().clone()
-                    };
-                    let edits = form.edits(&edited, &BTreeSet::new());
-                    knobs::settings_command(Some(&stale), &edits, form.bases()).unwrap()
-                }
-            };
-
-            let mut form = Form::default();
-            form.fill(Some(&stale), &[OUTPUT.into()]);
-            let first = edit(&mut form, 24);
-            assert_eq!(
-                first.expected_assignment().unwrap()[OUTPUT].as_ref(),
-                Some(&old)
-            );
-            let mut feedback = Feedback::default();
-            let pending = PendingRequest::new(action, &first, &views, &mut feedback);
-            let (batch, _) = pending.watch.as_ref().unwrap();
-            feedback.refused(*batch);
-            assert_eq!(
-                pending.form_failure(&failure, &mut form, Some(&stale)),
-                FormFailure::Refilled
-            );
-
-            let next = edit(&mut form, 40);
-            assert_eq!(
-                next.expected_assignment().unwrap()[OUTPUT].as_ref(),
-                Some(&current)
-            );
-            let assigned = assign::assignments_of(&next);
-            assert_eq!(assigned[0].project, current.project);
-            assert_eq!(assigned[0].preset, current.preset);
-            assert_eq!(assigned[0].fps, Some(40));
+            let sent = Some(wanted(&outputs, "/w/a"));
+            let pending = PendingRequest::new(action, sent, &[], &mut feedback);
+            assert_eq!(pending.takes_knob_back(&form), back, "{outputs:?}");
         }
     }
 
@@ -5496,9 +5265,8 @@ mod tests {
         let stop = Ticket(2);
         let removed = OutputSet::one("DP-2").unwrap();
         let stopped = OutputSet::one("DP-1").unwrap();
-        let remove_request = || Request::RemoveAssignment {
-            outputs: removed.clone(),
-        };
+        let remove_request =
+            || wlr_gui::multi_edit::command(Action::Remove, removed.as_slice()).unwrap();
         let mut actions = Gate::default();
         let mut confirm = ForgetConfirm::default();
         assert_eq!(
@@ -5556,7 +5324,7 @@ mod tests {
         let mut synced = false;
         let finished = DoneState {
             pending: &mut pending,
-            manager_edit: None,
+            is_manager_edit: false,
             monitor_actions: &mut actions,
             forget_confirm: &mut confirm,
             forget_deadline: Instant::now() + MANAGER_EDIT_PENDING_LIMIT,
@@ -5590,9 +5358,7 @@ mod tests {
         let mut confirm = ForgetConfirm::default();
         assert_eq!(
             actions.start(
-                Request::RemoveAssignment {
-                    outputs: outputs.clone()
-                },
+                wlr_gui::multi_edit::command(Action::Remove, outputs.as_slice()).unwrap(),
                 |_| Some(ticket)
             ),
             Start::Sent(ticket)
@@ -5610,7 +5376,7 @@ mod tests {
         let synced = std::cell::Cell::new(false);
         let finished = DoneState {
             pending: &mut pending,
-            manager_edit: Some(ticket),
+            is_manager_edit: true,
             monitor_actions: &mut actions,
             forget_confirm: &mut confirm,
             forget_deadline: Instant::now() + MANAGER_EDIT_PENDING_LIMIT,
@@ -5639,9 +5405,8 @@ mod tests {
         let first = OutputSet::one("DP-1").unwrap();
         let second = OutputSet::one("DP-2").unwrap();
         let stop = |outputs| Request::Stop { outputs };
-        let remove_first = || Request::RemoveAssignment {
-            outputs: first.clone(),
-        };
+        let remove_first =
+            || wlr_gui::multi_edit::command(Action::Remove, first.as_slice()).unwrap();
 
         assert_eq!(
             queue_monitor_command(&mut actions, true, stop(Some(first.clone())), |_| Some(
@@ -5706,14 +5471,13 @@ mod tests {
             code: None,
             rejection: None,
             message: "no final reply".into(),
-            current: None,
-            audio: None,
+            refused: Vec::new(),
         };
         let deadline = Instant::now() + MANAGER_EDIT_PENDING_LIMIT;
         let mut read_requested = false;
         let finished = DoneState {
             pending: &mut pending,
-            manager_edit: None,
+            is_manager_edit: false,
             monitor_actions: &mut actions,
             forget_confirm: &mut confirm,
             forget_deadline: deadline,
@@ -5779,350 +5543,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn a_power_edit_preserves_the_shared_switch_while_its_reply_is_pending() {
-        let current = ManagerSettings::default();
-        let power = ManagerPower {
-            battery: Some(PowerPolicy::OFF),
-            ..Default::default()
-        };
-        let shared_edit = ManagerEdit::SharedProcesses(false);
-        let power_edit = ManagerEdit::Power(power.clone());
-        let shared = settings_with_edits(&current, [&shared_edit]);
-        assert_eq!(shared.shared_processes, Some(false));
-        let both = settings_with_edits(&current, [&shared_edit, &power_edit]);
-        assert_eq!(both.shared_processes, Some(false));
-        assert_eq!(both.power, Some(power.clone()));
-        let Request::SetSettings { manager } = power_edit.request(&shared) else {
-            panic!("expected set-settings");
-        };
-        assert_eq!(
-            manager, both,
-            "the power command follows the accepted switch"
-        );
-        let Request::SetSettings { manager } = power_edit.request(&current) else {
-            panic!("expected set-settings");
-        };
-        assert!(
-            manager.shared_processes_or_default(),
-            "a rolled-back switch stays rolled back"
-        );
-        assert_eq!(
-            settings_with_edits(&current, [&power_edit, &shared_edit]).power,
-            Some(power),
-        );
-    }
-
-    #[test]
-    fn next_manager_edit_waits_for_status_that_includes_the_pending_save() {
-        const REVISION: u64 = 7;
-        let now = Instant::now();
-        let stale = status(REVISION - 1);
-        let mut queue = ManagerEditQueue::default();
-        queue.edits.extend([
-            ManagerEdit::SharedProcesses(false),
-            ManagerEdit::Pointer(false),
-        ]);
-
-        let Some((Request::SetSettings { manager }, Pending::ManagerSwitch)) =
-            queue.next_request(Some(&stale), now)
-        else {
-            panic!("expected the shared-processes edit");
-        };
-        assert_eq!(manager.shared_processes, Some(false));
-        assert!(manager.pointer_or_default());
-        let ticket = Ticket(1);
-        queue.in_flight = Some(ticket);
-        assert!(queue.next_request(Some(&stale), now).is_none());
-
-        let done = Err(Failure::from(
-            wlr_control::client::ClientError::AcceptedPending {
-                revision: REVISION,
-                cause: Box::new(wlr_control::client::ClientError::ClosedBeforeReply),
-            },
-        ));
-        assert!(queue.complete(ticket, &done, now));
-        assert!(
-            queue.next_request(Some(&stale), now).is_none(),
-            "the pointer edit must wait for the saved shared-processes value"
-        );
-
-        let fresh = Status {
-            revision: REVISION,
-            settings: manager,
-            ..stale
-        };
-        let Some((Request::SetSettings { manager }, Pending::ManagerSwitch)) =
-            queue.next_request(Some(&fresh), now)
-        else {
-            panic!("expected the pointer edit once the save is visible");
-        };
-        assert_eq!(manager.shared_processes, Some(false));
-        assert_eq!(manager.pointer, Some(false));
-    }
-
-    #[test]
-    fn manager_edit_deadline_reads_status_before_discarding_unconfirmed_edits() {
-        let now = Instant::now();
-        let current = status(6);
-        let ticket = Ticket(1);
-        let mut queue = ManagerEditQueue {
-            edits: VecDeque::from([
-                ManagerEdit::SharedProcesses(false),
-                ManagerEdit::Pointer(false),
-            ]),
-            in_flight: Some(ticket),
-            ..Default::default()
-        };
-        let done = Err(Failure {
-            kind: FailureKind::Pending { revision: 7 },
-            code: None,
-            rejection: None,
-            message: String::new(),
-            current: None,
-            audio: None,
-        });
-        assert!(queue.complete(ticket, &done, now));
-        let deadline = now + MANAGER_EDIT_PENDING_LIMIT;
-        let before_deadline = deadline - Duration::from_millis(1);
-        assert!(
-            queue
-                .next_request(Some(&current), before_deadline)
-                .is_none()
-        );
-        let shown = settings_with_edits(&current.settings, &queue.edits);
-        assert_eq!(shown.shared_processes, Some(false));
-        assert_eq!(shown.pointer, Some(false));
-
-        assert!(queue.start_status_read().is_none(), "before the deadline");
-        assert!(queue.next_request(Some(&current), deadline).is_none());
-        assert_eq!(queue.start_status_read(), Some(ticket));
-        assert!(queue.start_status_read().is_none(), "only one read");
-
-        assert!(
-            queue.next_request(Some(&current), deadline).is_none(),
-            "stale read"
-        );
-        assert_eq!(
-            queue.finish_status_read(ticket),
-            Some(ManagerEditLoss::UnknownWithUnsent)
-        );
-        assert_eq!(
-            queue.effective_settings(&current.settings),
-            current.settings
-        );
-        assert!(queue.awaiting_status.is_none());
-        assert!(queue.edits.is_empty());
-        assert!(
-            queue.next_request(Some(&current), deadline).is_none(),
-            "discarded edits must not be sent"
-        );
-    }
-
-    #[test]
-    fn new_manager_edit_uses_current_revision_after_an_unconfirmed_save() {
-        use wlr_control::{client::ClientError, protocol::ManagerAudio};
-
-        const REVISION: u64 = 7;
-        let now = Instant::now();
-        let deadline = now + MANAGER_EDIT_PENDING_LIMIT;
-        let mut current = Some(status(REVISION - 2));
-        let initial_settings = &current.as_ref().unwrap().settings;
-        let mut queue = ManagerEditQueue::default();
-        queue.enqueue(ManagerEdit::SharedProcesses(false), initial_settings);
-        assert!(queue.next_request(current.as_ref(), now).is_some());
-        let ticket = Ticket(1);
-        queue.in_flight = Some(ticket);
-        queue.enqueue(
-            ManagerEdit::Power(ManagerPower {
-                battery: Some(PowerPolicy::PAUSE),
-                ..Default::default()
-            }),
-            initial_settings,
-        );
-        let mut snapshot = status(REVISION - 1);
-        snapshot.settings.power = Some(ManagerPower {
-            battery: Some(PowerPolicy::reduce(12)),
-            ..Default::default()
-        });
-        snapshot.settings.audio = Some(ManagerAudio {
-            automute: Some(false),
-        });
-        let done = Err(Failure::from(ClientError::AcceptedPending {
-            revision: REVISION,
-            cause: Box::new(ClientError::ClosedBeforeReply),
-        }));
-        assert!(queue.complete(ticket, &done, now));
-
-        assert!(queue.next_request(current.as_ref(), deadline).is_none());
-        assert_eq!(queue.start_status_read(), Some(ticket));
-        assert!(update_status(&mut current, snapshot.clone()));
-        assert!(queue.next_request(current.as_ref(), deadline).is_none());
-        assert_eq!(
-            queue.finish_status_read(ticket),
-            Some(ManagerEditLoss::UnknownWithUnsent)
-        );
-        assert!(queue.edits.is_empty());
-
-        for seconds in [1, 2] {
-            assert!(update_status(&mut current, snapshot.clone()));
-            assert!(
-                queue
-                    .next_request(current.as_ref(), deadline + Duration::from_secs(seconds))
-                    .is_none(),
-                "same-revision snapshots must not replay discarded edits"
-            );
-            assert_eq!(
-                queue.effective_settings(&current.as_ref().unwrap().settings),
-                snapshot.settings
-            );
-        }
-
-        let current = current.as_ref().unwrap();
-        queue.enqueue(ManagerEdit::Pointer(false), &current.settings);
-        let Some((Request::SetSettings { manager }, Pending::ManagerSwitch)) =
-            queue.next_request(Some(current), deadline + Duration::from_secs(2))
-        else {
-            panic!("expected the new pointer edit at revision R−1");
-        };
-        assert_eq!(
-            manager,
-            ManagerSettings {
-                pointer: Some(false),
-                ..snapshot.settings
-            }
-        );
-        assert_eq!(queue.edits.len(), 1);
-    }
-
-    #[test]
-    fn fresh_deadline_status_advances_machine_settings_without_losing_the_first_edit() {
-        let now = Instant::now();
-        let stale = status(6);
-        let ticket = Ticket(1);
-        let mut queue = ManagerEditQueue {
-            edits: VecDeque::from([
-                ManagerEdit::SharedProcesses(false),
-                ManagerEdit::Pointer(false),
-            ]),
-            in_flight: Some(ticket),
-            ..Default::default()
-        };
-        let pending = Err(Failure::from(
-            wlr_control::client::ClientError::AcceptedPending {
-                revision: 7,
-                cause: Box::new(wlr_control::client::ClientError::ClosedBeforeReply),
-            },
-        ));
-        assert!(queue.complete(ticket, &pending, now));
-        let deadline = now + MANAGER_EDIT_PENDING_LIMIT;
-        assert!(queue.next_request(Some(&stale), deadline).is_none());
-        assert_eq!(queue.start_status_read(), Some(ticket));
-        let mut fresh = status(7);
-        fresh.settings.shared_processes = Some(false);
-        let Some((Request::SetSettings { manager }, Pending::ManagerSwitch)) =
-            queue.next_request(Some(&fresh), deadline)
-        else {
-            panic!("expected the pointer edit after the fresh read");
-        };
-        assert_eq!(manager.shared_processes, Some(false));
-        assert_eq!(manager.pointer, Some(false));
-        assert_eq!(queue.finish_status_read(ticket), None);
-    }
-
-    #[test]
-    fn disconnect_reports_unsent_and_unknown_machine_settings_and_clears_the_wait() {
-        let now = Instant::now();
-        let ticket = Ticket(1);
-        let mut queue = ManagerEditQueue::default();
-        let current = status(6);
-        assert_eq!(queue.disconnected(), None);
-        queue.enqueue(ManagerEdit::Pointer(false), &current.settings);
-        assert_eq!(queue.disconnected(), Some(ManagerEditLoss::Unsent));
-        queue.enqueue(ManagerEdit::Pointer(false), &current.settings);
-        queue.in_flight = Some(ticket);
-        assert_eq!(queue.disconnected(), Some(ManagerEditLoss::Unknown));
-        queue.enqueue(ManagerEdit::SharedProcesses(false), &current.settings);
-        queue.in_flight = Some(ticket);
-        queue.enqueue(ManagerEdit::Pointer(false), &current.settings);
-        let pending = Err(Failure::from(
-            wlr_control::client::ClientError::AcceptedPending {
-                revision: 7,
-                cause: Box::new(wlr_control::client::ClientError::ClosedBeforeReply),
-            },
-        ));
-        assert!(queue.complete(ticket, &pending, now));
-        assert!(
-            queue
-                .next_request(Some(&current), now + MANAGER_EDIT_PENDING_LIMIT)
-                .is_none()
-        );
-        assert_eq!(queue.start_status_read(), Some(ticket));
-        assert_eq!(
-            queue.disconnected(),
-            Some(ManagerEditLoss::UnknownWithUnsent)
-        );
-        assert_eq!(
-            queue.finish_status_read(ticket),
-            None,
-            "late deadline answer"
-        );
-        let mut new_status = status(1);
-        new_status.settings.shared_processes = Some(false);
-        assert!(
-            queue.next_request(Some(&new_status), now).is_none(),
-            "no replay"
-        );
-        assert_eq!(
-            queue.effective_settings(&new_status.settings),
-            new_status.settings
-        );
-    }
-
-    #[test]
-    fn the_visible_switch_value_makes_the_second_click_cancel_an_unsent_edit() {
-        let current = status(1);
-        let mut queue = ManagerEditQueue::default();
-        queue.enqueue(ManagerEdit::SharedProcesses(false), &current.settings);
-        queue.in_flight = Some(Ticket(1));
-        let before = queue.effective_settings(&current.settings);
-        queue.enqueue(
-            ManagerEdit::Pointer(!before.pointer_or_default()),
-            &current.settings,
-        );
-        let shown = queue.effective_settings(&current.settings);
-        assert!(
-            !shown.pointer_or_default(),
-            "the first click is visible while queued"
-        );
-        queue.enqueue(
-            ManagerEdit::Pointer(!shown.pointer_or_default()),
-            &current.settings,
-        );
-        let shown = queue.effective_settings(&current.settings);
-        assert!(
-            shown.pointer_or_default(),
-            "the second click restores the switch"
-        );
-        assert!(!shown.shared_processes_or_default());
-        assert_eq!(queue.edits.len(), 1, "only the already sent edit remains");
-
-        let mut fields = view::global_fields_of(&ManagerPower::default());
-        let original = view::global_power_from(&fields);
-        fields.idle_after += 60;
-        queue.enqueue(
-            ManagerEdit::Power(view::global_power_from(&fields)),
-            &current.settings,
-        );
-        let shown = queue.effective_settings(&current.settings);
-        assert_eq!(
-            view::global_fields_of(&shown.power.unwrap()).idle_after,
-            fields.idle_after
-        );
-        queue.enqueue(ManagerEdit::Power(original), &current.settings);
-        assert_eq!(queue.edits.len(), 1, "power rules restored before sending");
-    }
-
     fn launch_entry(title: &str) -> CatalogEntry {
         let dir = PathBuf::from(title);
         let json = serde_json::json!({"type": "scene", "title": title});
@@ -6137,6 +5557,8 @@ mod tests {
                 size: 0,
             },
             base: None,
+            missing: None,
+            name: None,
         }
     }
 
@@ -6177,101 +5599,8 @@ mod tests {
             failed.inspection_failed(Some(Ticket(2)), &failure),
             "report this request"
         );
-        assert!(!matches!(failed.inspection, LaunchInspection::Ready(_)));
+        assert!(!matches!(failed.inspection, LaunchInspection::Ready));
         assert_eq!(failed.selector.as_deref(), Some("Beach"));
-    }
-
-    /// The default is not written, and the duration set elsewhere stays.
-    #[test]
-    fn recent_edit_changes_only_the_number() {
-        let current = ManagerSettings {
-            pointer: Some(false),
-            recent: Some(RecentWallpapers {
-                keep: Some(12),
-                for_s: Some(3600),
-            }),
-            ..ManagerSettings::default()
-        };
-        let edited = |settings: &ManagerSettings, keep| {
-            let edit = ManagerEdit::Recent(keep);
-            assert!(!edit.already_shown(settings));
-            let Request::SetSettings { manager } = edit.request(settings) else {
-                panic!("expected set-settings");
-            };
-            assert!(edit.already_shown(&manager));
-            manager
-        };
-        let default = edited(&current, RecentWallpapers::DEFAULT_KEEP);
-        assert_eq!(default.pointer, Some(false));
-        assert_eq!(
-            default.recent,
-            Some(RecentWallpapers {
-                keep: None,
-                for_s: Some(3600)
-            })
-        );
-        let none = edited(&ManagerSettings::default(), 0);
-        assert_eq!(none.recent.unwrap().keep, Some(0));
-        assert_eq!(edited(&none, 8).recent, None);
-    }
-
-    #[test]
-    fn refused_manager_edit_advances_immediately() {
-        let now = Instant::now();
-        let current = status(6);
-        let ticket = Ticket(1);
-        let mut queue = ManagerEditQueue {
-            edits: VecDeque::from([
-                ManagerEdit::SharedProcesses(false),
-                ManagerEdit::Pointer(false),
-            ]),
-            in_flight: Some(ticket),
-            ..Default::default()
-        };
-        let done = Err(Failure {
-            kind: FailureKind::Refused,
-            code: None,
-            rejection: None,
-            message: String::new(),
-            current: None,
-            audio: None,
-        });
-        assert!(queue.complete(ticket, &done, now));
-
-        let Some((Request::SetSettings { manager }, Pending::ManagerSwitch)) =
-            queue.next_request(Some(&current), now)
-        else {
-            panic!("expected the pointer edit immediately after refusal");
-        };
-        assert_eq!(manager.shared_processes, current.settings.shared_processes);
-        assert_eq!(manager.pointer, Some(false));
-        assert_eq!(
-            settings_with_edits(&current.settings, &queue.edits),
-            manager
-        );
-    }
-
-    #[test]
-    fn pointer_switch_sends_only_the_off_value() {
-        let current = ManagerSettings {
-            shared_processes: Some(false),
-            ..Default::default()
-        };
-        let off = ManagerEdit::Pointer(false).request(&current);
-        let wire = serde_json::to_value(&off).unwrap();
-        assert_eq!(wire["manager"]["pointer"], false);
-        let Request::SetSettings { manager } = off else {
-            panic!("expected set-settings");
-        };
-        assert_eq!(manager.pointer, Some(false));
-        assert_eq!(manager.shared_processes, Some(false));
-        let on = ManagerEdit::Pointer(true).request(&manager);
-        let wire = serde_json::to_value(&on).unwrap();
-        assert!(wire["manager"].get("pointer").is_none());
-        let Request::SetSettings { manager } = on else {
-            panic!("expected set-settings");
-        };
-        assert_eq!(manager, current);
     }
 
     #[test]
@@ -6305,7 +5634,7 @@ mod tests {
         let changes = row.release().unwrap();
         let mut form = Form::default();
         form.fill(Some(&st), &["DP-2".to_owned()]);
-        let request = knobs::command(
+        let edit = knobs::command(
             Kind::Rate,
             &changes,
             &[source("DP-2")],
@@ -6313,17 +5642,10 @@ mod tests {
             form.bases(),
         )
         .unwrap();
-        let Request::SetAssignment { assignments, .. } = request else {
-            panic!("expected set-assignment");
-        };
-        assert_eq!(
-            assignments
-                .outputs()
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-            ["DP-1"]
-        );
-        assert!(assignments.get("DP-1").unwrap().playback_rate.is_some());
+        let wanted: Vec<_> = edit.assignments().collect();
+        assert_eq!(wanted.len(), 1);
+        assert_eq!(wanted[0].output, "DP-1");
+        assert!(wanted[0].playback_rate.is_some());
     }
 
     #[test]

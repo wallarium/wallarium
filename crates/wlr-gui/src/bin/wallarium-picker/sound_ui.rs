@@ -2,13 +2,12 @@
 //! decision `gui/wallpaper-sound-in-details-panel`).
 //!
 //! A wallpaper the manager knows (assigned, or remembered without a monitor)
-//! sends each edit with `set-wallpaper-audio`, paced by
-//! [`wlr_gui::wallpaper_audio::Sender`]; the manager stores the sound of a
-//! wallpaper on no monitor (`applied: stored`). A wallpaper the manager has no
-//! record of keeps the edit as a draft that "Apply" sends in
-//! `set-assignment.wallpapers`.
+//! sends each edit as a change of its settings, paced by
+//! [`wlr_gui::wallpaper_audio::Sender`]; one on no monitor keeps the sound for
+//! later, which a note here says. A wallpaper the manager has no record of
+//! keeps the edit as a draft that "Apply" sends with it.
 //! Failures of the per-monitor `transaction` events reach the user through
-//! the common feedback; `applied: stored` and `conflict` show a note here.
+//! the common feedback.
 
 use std::{
     collections::HashMap,
@@ -17,10 +16,9 @@ use std::{
 };
 
 use slint::{SharedString, Timer};
-use wlr_control::protocol::{
-    ErrorCode, Reply, Request, WallpaperAudio, WallpaperAudioApplied, WallpaperSettings,
-};
+use wlr_control::protocol::{Reply, Request, SettingsChange, WallpaperAudio, WallpaperChange};
 use wlr_gui::{
+    change,
     link::Failure,
     sound,
     wallpaper_audio::{self, Edit, Mode, Note, Outcome, Sender, Step},
@@ -205,19 +203,18 @@ impl App {
     fn sound_step(&mut self, key: &Path, step: Step<WallpaperAudio>) {
         match step {
             Step::Send(send) => {
-                let request = Request::SetWallpaperAudio {
-                    wallpaper: key.to_owned(),
-                    audio: send.audio,
-                    // A wallpaper on a monitor always has a record; `{}` is
-                    // the defaults.
-                    expected_audio: Some(send.expected.unwrap_or_default()),
-                };
-                let sent = self.send(
-                    request,
-                    Pending::WallpaperAudio {
-                        key: key.to_owned(),
-                    },
-                );
+                let before = send.before.unwrap_or_default();
+                let change = self
+                    .wallpaper_name(key)
+                    .map(|name| change::sound(name, &before, &send.audio));
+                let sent = change.and_then(|change| {
+                    let change = SettingsChange {
+                        wallpapers: vec![change],
+                        ..SettingsChange::default()
+                    };
+                    let key = key.to_owned();
+                    self.send(Request::Change(change), Pending::WallpaperAudio { key })
+                });
                 if sent.is_none()
                     && let Some(sender) = self.sound.senders.get_mut(key)
                 {
@@ -247,14 +244,11 @@ impl App {
         self.sound_step(key, step);
     }
 
-    /// The reply to a `set-wallpaper-audio` of `key`.
+    /// The reply to a change of the sound of `key`.
     pub(super) fn sound_done(&mut self, key: &Path, result: &Result<Reply, Failure>) {
         let outcome = match result {
-            Ok(Reply::WallpaperAudio { applied, .. }) => Outcome::Applied {
-                stored: *applied == WallpaperAudioApplied::Stored,
-            },
-            Err(failure) if failure.code == Some(ErrorCode::Conflict) => Outcome::Conflict {
-                current: failure.audio.clone(),
+            Ok(Reply::Changed { outputs, .. }) => Outcome::Applied {
+                stored: outputs.is_empty(),
             },
             _ => Outcome::Failed,
         };
@@ -288,22 +282,15 @@ impl App {
         self.sound.timer.stop();
     }
 
-    /// The draft of the wallpaper "Apply" sends, as `set-assignment.wallpapers`
-    /// wants it; only for a wallpaper without a record (on no monitor yet).
-    pub(super) fn sound_draft_for_apply(
-        &self,
-        base: &Path,
-    ) -> Option<(PathBuf, WallpaperSettings)> {
+    /// The draft that "Apply" sends with the wallpaper; only for one without a
+    /// record (on no monitor yet).
+    pub(super) fn sound_draft_for_apply(&self, base: &Path) -> Option<WallpaperChange> {
         let key = wallpaper_audio::key_of(base);
         if wallpaper_audio::record(self.status.as_ref(), &key).is_some() {
             return None;
         }
-        let audio = self.sound.drafts.get(&key)?.clone();
-        Some((key, WallpaperSettings { audio }))
+        let draft = self.sound.drafts.get(&key)?;
+        let name = self.wallpaper_name(base)?;
+        Some(change::sound(name, &WallpaperAudio::default(), draft))
     }
-}
-
-/// Keeps the conflict toast out: the section explains it itself.
-pub(super) fn quiet_failure(pending: &Pending, failure: &Failure) -> bool {
-    matches!(pending, Pending::WallpaperAudio { .. }) && failure.code == Some(ErrorCode::Conflict)
 }

@@ -650,9 +650,6 @@ msgstr "Кадры отправляются на экран с заданной 
 msgid "This wallpaper reacts to the mouse"
 msgstr "Эти обои реагируют на мышь"
 
-msgid "Parallax and interaction. Clicks on the wallpaper do not go to the desktop."
-msgstr "Параллакс и интерактив. Клики по обоям не уходят на рабочий стол."
-
 msgid "Off for all wallpapers in Settings"
 msgstr "Выключено для всех обоев в Настройках"
 
@@ -1565,14 +1562,8 @@ msgstr "Настройки не сохранены"
 msgid "The compatibility list was not saved"
 msgstr "Список совместимости не сохранён"
 
-msgid "Settings were not saved because the connection was lost. Try again when the service reconnects."
-msgstr "Настройки не сохранены: связь со службой прервалась. Повторите после восстановления связи."
-
 msgid "Could not confirm that the setting was saved. Check Settings when the service responds."
 msgstr "Результат сохранения настройки неизвестен. Проверьте настройки, когда служба ответит."
-
-msgid "Could not confirm that the setting was saved. The other changes were not sent. Check Settings when the service responds."
-msgstr "Результат сохранения настройки неизвестен. Остальные изменения не отправлены. Проверьте настройки, когда служба ответит."
 
 msgid "Could not find a wallpaper for “{}”. Check the title in the catalog and try again."
 msgstr "Обои по запросу «{}» не найдены. Проверьте название в каталоге и попробуйте снова."
@@ -1640,9 +1631,6 @@ msgstr "{} — файл пакета"
 msgid "Speed of effects"
 msgstr "Скорость эффектов"
 
-msgid "How fast the wallpaper's animation, video and sound run. Applied right away."
-msgstr "Как быстро идут анимация, видео и звук обоев. Применяется сразу."
-
 msgid "Web wallpapers do not support changing the speed"
 msgstr "Веб-обои не поддерживают изменение скорости"
 
@@ -1654,9 +1642,6 @@ msgstr "Эти обои не поддерживают изменение ско�
 
 msgid "{}×"
 msgstr "{}×"
-
-msgid "{}× is outside what these wallpapers allow — set to {}×"
-msgstr "{}× — больше, чем позволяют эти обои; установлено {}×"
 
 msgid "Applied: {}×"
 msgstr "Применено: {}×"
@@ -2051,9 +2036,6 @@ msgstr "Звук восстанавливается…"
 msgid "Saved. It plays when the wallpaper is shown again."
 msgstr "Сохранено: зазвучит, когда обои снова покажутся."
 
-msgid "Changed elsewhere; showing the current value."
-msgstr "Изменено в другом месте — показано текущее значение."
-
 msgid "Sound"
 msgstr "Звук"
 
@@ -2210,3 +2192,24 @@ msgstr "Измените настройки в самом файле."
 
 msgid "The last change of the settings was not written. Make it again."
 msgstr "Последняя правка настроек не записалась. Сделайте её ещё раз."
+
+msgid "The wallpaper service did not find this wallpaper."
+msgstr "Служба обоев не нашла эти обои."
+
+msgid "Check that its folder is still there and is a library folder in Settings, then choose the wallpaper again."
+msgstr "Проверьте, что папка обоев на месте и добавлена в библиотеку в настройках, и выберите обои снова."
+
+msgid "How fast the wallpaper's animation, video and sound run. Applied right away, on every monitor with this wallpaper."
+msgstr "Как быстро идут анимация, видео и звук обоев. Меняется сразу и на всех мониторах с этими обоями."
+
+msgid "Parallax and interaction; the same on every monitor with this wallpaper. Clicks on the wallpaper do not go to the desktop."
+msgstr "Параллакс и взаимодействие — одинаково на всех мониторах с этими обоями. Щелчки по обоям не попадают на рабочий стол."
+
+msgid "The same on every monitor with this wallpaper."
+msgstr "Одинаково на всех мониторах с этими обоями."
+
+msgid "The wallpaper service does not accept this value. Choose another one."
+msgstr "Служба обоев не принимает это значение. Выберите другое."
+
+msgid "The wallpaper service does not know this setting. Update the app and the engine to the same build."
+msgstr "Служба обоев не знает эту настройку. Обновите приложение и движок до одной сборки."

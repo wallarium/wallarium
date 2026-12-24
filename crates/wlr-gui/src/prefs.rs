@@ -310,4 +310,13 @@ mod tests {
         assert!(prefs.set_source_enabled(source, true) && prefs.source_enabled(source));
         assert!(!prefs.set_source_enabled(Path::new("rel"), false));
     }
+
+    /// The same text gives the service the same folders (`settings_library_tests`
+    /// of the engine).
+    #[test]
+    fn folders_come_from_the_settings_file() {
+        let read = wlr_config::read(b"[library]\nfolders = [\"~/Wallpapers\"]\n");
+        let prefs = Prefs::of(&read.settings.expect("TOML"), Some(Path::new("/home/u")));
+        assert_eq!(prefs.library_folders, [Path::new("/home/u/Wallpapers")]);
+    }
 }

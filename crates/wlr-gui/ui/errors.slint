@@ -68,6 +68,7 @@ export global ErrorText {
         if key == 61 { return @tr("The wallpaper service did not accept the change: a setting does not fit."); }
         if key == 62 { return @tr("There is a mistake in the settings file, so the service changes nothing in it."); }
         if key == 63 { return @tr("The settings file is read-only."); }
+        if key == 64 { return @tr("The wallpaper service did not find this wallpaper."); }
         return "";
     }
     public pure function forget-what(key: int) -> string {
@@ -139,6 +140,7 @@ export global ErrorText {
         if key == 61 { return @tr("Open the details; if the error repeats, update the app and the engine to the same build."); }
         if key == 62 { return @tr("“wallarium config check” explains every mistake. Correct the file and try again."); }
         if key == 63 { return @tr("Change the settings in the file itself."); }
+        if key == 64 { return @tr("Check that its folder is still there and is a library folder in Settings, then choose the wallpaper again."); }
         return "";
     }
 }

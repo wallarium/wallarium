@@ -3,17 +3,18 @@
 //!
 //! Gestures, grouping and snapping are [`crate::multi_knob`]; this module
 //! adds the monitor colours, what each row reads from a monitor's settings,
-//! the texts (tooltip, accessible label) and the request: one `set-assignment`
+//! the texts (tooltip, accessible label) and the request: one change
 //! over the monitors a change touched, each over its own settings as the panel
-//! was filled, with its base as `expected_assignment` (the save of the panel,
-//! `assign::settings_request_for`). Decision `gui/multi-knob-slider`, section «UI».
+//! was filled, which says what is news (the save of the panel,
+//! [`settings_command`]). Decision `gui/multi-knob-slider`, section «UI».
 
 use std::collections::BTreeMap;
 
-use wlr_control::protocol::{Assignment, FPS_RANGE, FpsMode, PowerPolicy, Request, Status};
+use wlr_control::protocol::{Assignment, FPS_RANGE, FpsMode, PowerPolicy, Status};
 
 use crate::{
     assign::{self, AssignError, Settings},
+    change::Edit,
     limits::REDUCE_SLIDER_MAX,
     model,
     multi_knob::{
@@ -378,8 +379,8 @@ pub fn multiple_edits(sources: &[Source], on: bool) -> Vec<(String, Settings)> {
         .collect()
 }
 
-/// The one request of `changes`: a `set-assignment` of the changed monitors
-/// only, each over its own assignment, `expected_assignment` per monitor.
+/// The one edit of `changes`: the changed monitors only, each over what the form
+/// was filled with.
 ///
 /// # Errors
 ///
@@ -390,45 +391,55 @@ pub fn command(
     sources: &[Source],
     status: Option<&Status>,
     bases: Option<&Bases>,
-) -> Result<Request, AssignError> {
+) -> Result<Edit, AssignError> {
     if kind != Kind::Rate {
         return settings_command(status, &edits(kind, changes, sources), bases);
     }
-    let mut expected = Bases::default();
-    let assignments = changes
-        .iter()
-        .map(|c| {
-            let mut assignment = settings_base(status, bases, &c.monitor)?;
-            expected
-                .0
-                .insert(c.monitor.clone(), Some(assignment.clone()));
-            assignment.playback_rate =
-                playback::field_of((c.value * 100.0).round().clamp(1.0, 65535.0) as u16);
-            Ok(assignment)
-        })
-        .collect::<Result<Vec<_>, AssignError>>()?;
-    assign::set_assignment(assignments, Some(&expected))
+    let rates = changes.iter().map(|change| {
+        let rate = (change.value * 100.0).round().clamp(1.0, 65535.0) as u16;
+        (change.monitor.as_str(), playback::field_of(rate))
+    });
+    edit(status, bases, rates, |assignment, rate| {
+        assignment.playback_rate = rate;
+    })
 }
 
 /// Writes panel settings over the form's base assignment for each output.
 ///
 /// # Errors
 ///
-/// Returns an error when there is no assignment to save or a target output is invalid.
+/// [`AssignError`] when there is no assignment to change.
 pub fn settings_command(
     status: Option<&Status>,
     edits: &[(String, Settings)],
     bases: Option<&Bases>,
-) -> Result<Request, AssignError> {
-    let assignments = edits
+) -> Result<Edit, AssignError> {
+    let edits = edits
         .iter()
-        .map(|(output, settings)| {
-            let mut assignment = settings_base(status, bases, output)?;
-            settings.write_to(&mut assignment);
-            Ok(assignment)
-        })
-        .collect::<Result<Vec<_>, AssignError>>()?;
-    assign::set_assignment(assignments, bases)
+        .map(|(name, settings)| (name.as_str(), settings));
+    edit(status, bases, edits, |assignment, settings| {
+        settings.write_to(assignment);
+    })
+}
+
+fn edit<'a, T>(
+    status: Option<&Status>,
+    bases: Option<&Bases>,
+    values: impl Iterator<Item = (&'a str, T)>,
+    write: impl Fn(&mut Assignment, T),
+) -> Result<Edit, AssignError> {
+    let mut wanted = Vec::new();
+    for (output, value) in values {
+        let mut assignment = settings_base(status, bases, output)?;
+        write(&mut assignment, value);
+        wanted.push(assignment);
+    }
+    if wanted.is_empty() {
+        return Err(AssignError::NoOutputs);
+    }
+    Ok(Edit::settings(wanted, |output| {
+        settings_base(status, bases, output).ok()
+    }))
 }
 
 fn settings_base(

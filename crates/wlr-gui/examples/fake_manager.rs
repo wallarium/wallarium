@@ -112,15 +112,15 @@ use wlr_control::protocol::{
 use wlr_control::{
     framing::{FrameReader, write_frame},
     protocol::{
-        Assignment, Capability, ClientFrame, DesktopMode, DesktopPolicyStatus, DesktopStacking,
-        ErrorBody, ErrorCode, Event, Fit, FitSupport, IdlePolicy, Inspect, LiveOutcome,
-        LogicalGeometry, ManagerPower, ManagerSettings, Offer, OutputInfo, OutputStatus,
-        PageStatus, PauseState, PhysicalSize, PlaybackRateSupport, PowerEffect, PowerMode,
-        PowerPolicy, PowerState, Problem, ProblemCode, ProcessId, ProcessKind, ProcessRestart,
-        ProcessStatus, ProjectKind, PropertyOutcome, PropertySchema, RejectedAssignment,
-        RejectedCode, Reply, Request, RestartState, SeparateReason, ServerFrame, ServerHello,
-        SettingsChange, SharedSupport, Stage, Status, Support, Target, TransactionPhase, Transform,
-        Transition, Verdict, WallpaperCapabilities,
+        Assignment, ClientFrame, DesktopMode, DesktopPolicyStatus, DesktopStacking, ErrorBody,
+        ErrorCode, Event, Fit, FitSupport, IdlePolicy, Inspect, LiveOutcome, LogicalGeometry,
+        ManagerPower, ManagerSettings, Offer, OutputInfo, OutputStatus, PageStatus, PauseState,
+        PhysicalSize, PlaybackRateSupport, PowerEffect, PowerMode, PowerPolicy, PowerState,
+        Problem, ProblemCode, ProcessId, ProcessKind, ProcessRestart, ProcessStatus, ProjectKind,
+        PropertyOutcome, PropertySchema, RejectedAssignment, RejectedCode, Reply, Request,
+        RestartState, SeparateReason, ServerFrame, ServerHello, SettingsChange, SharedSupport,
+        Stage, Status, Support, Target, TransactionPhase, Transform, Transition, Verdict,
+        WallpaperCapabilities,
     },
 };
 use wlr_gui::catalog::project::{ProjectType, read_project};
@@ -682,7 +682,7 @@ fn main() -> anyhow::Result<()> {
     eprintln!(
         "fake manager listening on {} ({} capabilities, {} projects)",
         socket.display(),
-        capabilities().len(),
+        wlr_gui::link::REQUIRED_CAPABILITIES.len(),
         projects.len()
     );
     for stream in listener.incoming() {
@@ -1269,15 +1269,6 @@ fn subscribe(state: &mut State) -> (Event, mpsc::Receiver<Event>) {
     (snapshot, rx)
 }
 
-/// Those the window needs, and `change`.
-fn capabilities() -> Vec<Capability> {
-    let mut capabilities = wlr_gui::link::REQUIRED_CAPABILITIES.to_vec();
-    if !capabilities.contains(&Capability::Change) {
-        capabilities.push(Capability::Change);
-    }
-    capabilities
-}
-
 fn error(code: ErrorCode, message: &str) -> ErrorBody {
     ErrorBody::new(code, message)
 }
@@ -1316,7 +1307,7 @@ fn serve(stream: UnixStream, shared: &Shared, reply_delay: Duration) -> anyhow::
         &ServerFrame::Hello(ServerHello {
             contract: wlr_control::protocol::Contract::PROTOCOL,
             server: "fake-manager/0.3 (wlr-gui example)".into(),
-            capabilities: capabilities(),
+            capabilities: wlr_gui::link::REQUIRED_CAPABILITIES.to_vec(),
         }),
     )?;
     let Some(frame) = reader.read::<ClientFrame>()? else {
@@ -1630,6 +1621,30 @@ fn serve(stream: UnixStream, shared: &Shared, reply_delay: Duration) -> anyhow::
                 thread::spawn(move || advance(&shared, &started, revision));
             }
             response?;
+        }
+        Request::PreviewProperties { outputs, values } => {
+            let mut state = shared.lock().expect("state lock");
+            let revision = state.revision;
+            for output in outputs.as_slice() {
+                for (name, value) in &values {
+                    broadcast(&mut state, &|_| Event::PropertyApplied {
+                        target: Target::Output(output.clone()),
+                        revision,
+                        name: name.clone(),
+                        value: Some(value.clone()),
+                        preview: true,
+                        outcome: LiveOutcome::Applied { note: None },
+                    });
+                }
+            }
+            drop(state);
+            reply(
+                &mut writer,
+                Ok(Reply::Property {
+                    outcome: PropertyOutcome::Applied,
+                    revisions: BTreeMap::new(),
+                }),
+            )?;
         }
         Request::RevertPreview { .. } => {
             reply(

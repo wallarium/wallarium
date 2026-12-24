@@ -36,6 +36,14 @@ pub struct CatalogEntry {
     /// every read of the library ([`find_bases`]) and never cached.
     #[serde(skip)]
     pub base: Option<Base>,
+    /// For a preset without [`Self::base`]: which project of the chain under it
+    /// is not here.
+    #[serde(skip)]
+    pub missing: Option<String>,
+    /// What the settings file calls it. As [`Self::base`], looked up on every
+    /// read of the library.
+    #[serde(skip)]
+    pub name: Option<String>,
 }
 
 /// What a preset is laid over.
@@ -184,6 +192,8 @@ pub fn scan(sources: &[Source], cached: &[CatalogEntry]) -> ScanResult {
                         meta,
                         stamp,
                         base: None,
+                        missing: None,
+                        name: None,
                     });
                 }
                 Err(_) => result.skipped += 1,
@@ -236,40 +246,60 @@ pub fn find_bases(entries: &mut [CatalogEntry], places: &Places<'_>) {
         .collect();
     for entry in entries {
         let dependency = entry.meta.dependency.as_deref();
-        entry.base = dependency.and_then(|id| find_base(id, places, &known));
+        let found = dependency.map(|id| find_base(id, places, &known));
+        (entry.base, entry.missing) = match found {
+            None => (None, None),
+            Some(Ok(base)) => (Some(base), None),
+            Some(Err(missing)) => (None, Some(missing)),
+        };
     }
 }
 
-/// Follows presets of presets down to the wallpaper, as the engine does.
+/// Names every one of `entries` as the settings file does.
+pub fn name_all(entries: &mut [CatalogEntry], places: &Places<'_>) {
+    for entry in entries {
+        entry.name = places.name_of(&entry.dir);
+    }
+}
+
+/// Follows presets of presets down to the wallpaper, as the engine does; an
+/// error is the one that is not found.
 fn find_base(
     id: &str,
     places: &Places<'_>,
     known: &HashMap<PathBuf, (ProjectType, Option<String>)>,
-) -> Option<Base> {
+) -> Result<Base, String> {
     let mut chain: Vec<Dependency> = Vec::new();
     let mut id = id.to_owned();
     loop {
-        let root = places.base(&id)?;
+        let Some(root) = places.base(&id) else {
+            return Err(id);
+        };
         if chain.iter().any(|dependency| dependency.root == root) {
-            return None;
+            return Err(id);
         }
         let (kind, next) = match known.get(&root) {
             Some(meta) => meta.clone(),
-            None => {
-                let meta = read_project(&root).ok()?;
-                (meta.kind, meta.dependency)
-            }
+            None => match read_project(&root) {
+                Ok(meta) => (meta.kind, meta.dependency),
+                Err(_) => return Err(id),
+            },
         };
-        chain.push(Dependency { id, root });
+        let dependency = Dependency {
+            id: id.clone(),
+            root,
+        };
         if kind != ProjectType::Preset {
+            chain.push(dependency);
             let deeper = chain.split_off(1);
-            return Some(Base {
-                dependency: chain.pop()?,
+            return Ok(Base {
+                dependency: chain.remove(0),
                 deeper,
                 kind,
             });
         }
-        id = next?;
+        chain.push(dependency);
+        id = next.ok_or(id)?;
     }
 }
 
@@ -346,6 +376,8 @@ mod tests {
         project(&workshop, "4", &preset(5));
         project(&workshop, "5", &preset(4));
         project(&workshop, "6", r#"{"preset":{},"dependency":"aurora"}"#);
+        project(&workshop, "7", &preset(8));
+        project(&workshop, "8", &preset(9));
         let entries = workshop_entries(workshop);
         let entry = |name: &str| {
             let named = |entry: &&CatalogEntry| entry.dir.ends_with(name);
@@ -359,9 +391,12 @@ mod tests {
         assert_eq!(engine_kind(entry("3")), ProjectType::Video);
         assert!(entry("3").wallpaper_dir().ends_with("1"));
         assert!(entry("1").wallpaper_dir().ends_with("1"));
-        for lost in ["4", "5", "6"] {
+        for lost in ["4", "5", "6", "7"] {
             assert_eq!(engine_kind(entry(lost)), ProjectType::Preset, "{lost}");
         }
+        // The one that is not here, not the preset between.
+        assert_eq!(entry("7").missing.as_deref(), Some("9"));
+        assert_eq!(entry("3").missing, None);
     }
 
     #[test]
@@ -532,7 +567,7 @@ mod tests {
     #[test]
     fn a_preset_names_its_base_root_for_the_engine() {
         // Live report: `inspect` of a preset without `dependencies` is
-        // `preflight-failed` (not in the explicit local allowlist).
+        // `preflight-failed`.
         let root = TempDir::new();
         let workshop = root.path().join("431960");
         let base_dir = project(&workshop, "555", r#"{"title":"Base","type":"scene"}"#);

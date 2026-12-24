@@ -99,14 +99,16 @@ waiting for monitor, failed). Check one or more monitors and change their settin
 - **Frame rate:** a limit from 1 to 240 frames/s (default 30), or **In step with the monitor** for
   every n-th refresh with even frame spacing. The map shows the frame rate each monitor really gets.
 - **Speed of effects:** plays a scene's animation and sound, or a video, faster or slower (0.25×
-  to 4× for scenes, up to 2× for videos; not for web wallpapers).
+  to 4× for scenes, up to 2× for videos; not for web wallpapers). The speed belongs to the wallpaper: it
+  is the same on every monitor that shows it.
 - **Placement:** **Fill** (crop the edges, default), **Fit** (whole picture with bars) or
   **Stretch**.
-- **This wallpaper reacts to the mouse:** turn mouse input off for this monitor.
+- **This wallpaper reacts to the mouse:** turn mouse input off for the wallpaper, on every monitor that shows it.
 - **Power saving:** what to do when the monitor is **Covered by windows** (default: lower to
   15 frames/s) and under a **Fullscreen window** (default: pause). See
   [power rules](configuration.md#power-rules).
-- **Advanced** (videos only): **Video color conversion on the CPU (compatibility)**.
+- **Advanced** (videos only): **Video color conversion on the CPU (compatibility)**, for the wallpaper on
+  every monitor.
 - **Forget** removes a disconnected monitor and its settings.
 - **Recover** restarts a monitor that needs recovery after a failure. While there is no button and the
   monitor says "Restarting…", the wallpaper starts again by itself.

@@ -10,6 +10,7 @@ import { ServiceSection } from "service.slint";
 import { LibraryText, Onboarding, WizardButton } from "onboarding.slint";
 import { AppearanceSection } from "a11y.slint";
 import { FocusTarget } from "focus.slint";
+import { Refused, RefusedNote } from "refused.slint";
 
 component Card inherits Rectangle {
     in property <string> title;
@@ -333,6 +334,7 @@ export component SettingsPage inherits Rectangle {
                                 toggled(v) => { Backend.set-desktop-policy(v ? 1 : 0); }
                             }
                         }
+                        if Refused.at("power.automatic") != "": RefusedNote { place: "power.automatic"; }
                         Divider { }
                         GlobalPolicyRow {
                             enabled: root.automatic-rules-editable;
@@ -341,6 +343,7 @@ export component SettingsPage inherits Rectangle {
                             mode <=> Backend.idle-mode;
                             fps <=> Backend.idle-fps;
                         }
+                        if Refused.at("power.when_idle") != "": RefusedNote { place: "power.when_idle"; }
                         HorizontalLayout {
                             height: 26px;
                             spacing: 8px;
@@ -388,6 +391,7 @@ export component SettingsPage inherits Rectangle {
                             }
                             Rectangle { horizontal-stretch: 1; }
                         }
+                        if Refused.at("power.idle_after") != "": RefusedNote { place: "power.idle_after"; }
                         Divider { }
                         GlobalPolicyRow {
                             enabled: root.automatic-rules-editable;
@@ -396,6 +400,7 @@ export component SettingsPage inherits Rectangle {
                             mode <=> Backend.locked-mode;
                             fps <=> Backend.locked-fps;
                         }
+                        if Refused.at("power.when_locked") != "": RefusedNote { place: "power.when_locked"; }
                         Divider { }
                         GlobalPolicyRow {
                             enabled: root.automatic-rules-editable;
@@ -404,6 +409,7 @@ export component SettingsPage inherits Rectangle {
                             mode <=> Backend.battery-mode;
                             fps <=> Backend.battery-fps;
                         }
+                        if Refused.at("power.on_battery") != "": RefusedNote { place: "power.on_battery"; }
                         Divider { }
                         // Shared drawing for identical wallpapers (`manager.shared_processes`,
                         // decision `gui/protocol-2-monitors-page`).
@@ -423,6 +429,7 @@ export component SettingsPage inherits Rectangle {
                                 toggled(on) => { Backend.shared-processes-changed(on); }
                             }
                         }
+                        if Refused.at("performance.share_identical") != "": RefusedNote { place: "performance.share_identical"; }
                         Divider { }
                         // Both hints reserve the row height: the switch does not move (decision
                         // `gui/no-layout-shift-animated`).
@@ -440,6 +447,7 @@ export component SettingsPage inherits Rectangle {
                                 toggled(on) => { Backend.pointer-enabled-changed(on); }
                             }
                         }
+                        if Refused.at("input.mouse") != "": RefusedNote { place: "input.mouse"; }
                         Divider { }
                         // `manager.recent.keep` (decision `manager/recent-wallpapers-setting`).
                         recent := Row {
@@ -455,6 +463,7 @@ export component SettingsPage inherits Rectangle {
                                 changed(i) => { Backend.recent-chosen(i); }
                             }
                         }
+                        if Refused.at("performance.keep_recent") != "": RefusedNote { place: "performance.keep_recent"; }
                     }
                 }
 
