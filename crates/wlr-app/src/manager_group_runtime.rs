@@ -2757,19 +2757,23 @@ impl Server {
             && !self.pointer_needs_separate(assignment)
             && !self.refused(assignment, &super::topology::ProjectFacts::default())
     }
-    /// The running group member on `name`. A detached member does not
-    /// count once the output runs as an independent output again
-    /// (set-group-members, dissolve-group).
+    /// The running group member on `name`. One that left its output counts only
+    /// while no other process has the output and its own is still planned.
     fn group_member_on(&self, name: &str) -> Option<&GroupMember> {
-        self.groups
-            .values()
-            .flat_map(|group| {
-                group.members.iter().filter(move |member| {
-                    !(member_detached(member) && self.group_gives_way(&group.specification.id))
+        let members = || {
+            self.groups
+                .values()
+                .flat_map(|group| {
+                    group.members.iter().filter(|member| {
+                        !(member_detached(member) && self.group_gives_way(&group.specification.id))
+                    })
                 })
-            })
-            .filter(|member| !released_to_independent(member, &self.active, &self.candidates))
-            .find(|member| member.expected.address.output == name)
+                .filter(|member| !released_to_independent(member, &self.active, &self.candidates))
+                .filter(|member| member.expected.address.output == name)
+        };
+        members()
+            .find(|member| !member_detached(member))
+            .or_else(|| members().next())
     }
     /// The launch of the Shared process that shows `name`.
     pub(super) fn group_ticket_of(&self, name: &str) -> Option<Ticket> {
