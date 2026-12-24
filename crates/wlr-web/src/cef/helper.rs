@@ -1701,7 +1701,7 @@ fn finish_capture(view: &View, id: i32, extent: Result<[u32; 2], WebError>) {
             return;
         }
         Ok(extent) if Some(extent) != physical => {
-            readiness.captured_other_size(id, super::readiness::now());
+            readiness.captured_other_size(id, extent, super::readiness::now());
             view.activation
                 .lock()
                 .unwrap_or_else(|_| std::process::abort())
@@ -3863,6 +3863,24 @@ fn give_up(
     }
 }
 
+/// Tells a page that draws in another size than asked for from one that draws nothing.
+fn another_size(view: &View) -> String {
+    let shown = view
+        .readiness
+        .lock()
+        .unwrap_or_else(|_| std::process::abort())
+        .other_size();
+    let wanted = view
+        .paint_viewport()
+        .map(|viewport| viewport.physical_size());
+    match (shown, wanted) {
+        (Some([w, h]), Some([width, height])) => {
+            format!(": it shows {w}x{h} instead of {width}x{height}")
+        }
+        _ => String::new(),
+    }
+}
+
 /// What the page of `view` owes now. `change` is the number of the pause or return the
 /// host waits for.
 fn page_now(view: &View, change: Option<u64>) -> Page {
@@ -4822,6 +4840,10 @@ impl ViewLoop {
             None => return,
             // Nobody has seen this browser yet: the wallpaper before it comes back.
             Some(Debt::Start) if view.id == crate::CefViewId::FIRST => {
+                diagnostic(format_args!(
+                    "renderer first picture timeout{}",
+                    another_size(view)
+                ));
                 fault.replace(WebError::Limit("CEF startup capture deadline exceeded"));
                 return;
             }
@@ -4849,7 +4871,7 @@ impl ViewLoop {
         give_up(
             view,
             cef_ipc::RendererTermination::Unresponsive,
-            format_args!("renderer {answer} timeout"),
+            format_args!("renderer {answer} timeout{}", another_size(view)),
         );
     }
 
@@ -7068,6 +7090,13 @@ mod tests {
             let readiness = view.readiness.lock().unwrap();
             assert_eq!(readiness.fault().is_some(), fails);
             assert_eq!(readiness.answers(), 0, "not what the page was asked for");
+            drop(readiness);
+            let told = if fails {
+                ""
+            } else {
+                ": it shows 2x1 instead of 1x1"
+            };
+            assert_eq!(another_size(&view), told);
         }
     }
 
@@ -7079,7 +7108,7 @@ mod tests {
             let now = Duration::from_secs(second);
             let mut ready = view.readiness.lock().unwrap();
             let id = ready.request(now, 1).unwrap().id;
-            ready.captured_other_size(id, now);
+            ready.captured_other_size(id, [9, 9], now);
         });
         assert_eq!(given_up, Some((30, Debt::Picture)));
         assert!(view.readiness.lock().unwrap().fault().is_none());

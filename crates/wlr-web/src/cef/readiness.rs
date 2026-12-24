@@ -69,6 +69,8 @@ pub(super) struct Readiness {
     /// The last capture of this view that has shown the picture asked for, or one that a
     /// newer size had cancelled: a page too slow for its new sizes is no silent one.
     answered: i32,
+    /// What the last capture showed if that was another size than asked for.
+    other_size: Option<[u32; 2]>,
 }
 impl Readiness {
     pub fn new(generation: u64) -> Self {
@@ -82,6 +84,7 @@ impl Readiness {
             phase: Phase::Loading,
             fault: None,
             answered: 0,
+            other_size: None,
         }
     }
     /// Asks for a capture when the page may be captured now.
@@ -186,11 +189,16 @@ impl Readiness {
     /// The capture `id` showed another size than the view has: the browser follows a resize
     /// by itself, after many of them late. Schedules another one. This is no answer of the
     /// page, so one that never follows is given up like a silent one.
-    pub fn captured_other_size(&mut self, id: i32, now: Duration) {
+    pub fn captured_other_size(&mut self, id: i32, size: [u32; 2], now: Duration) {
         if self.expected(id).is_none() {
             return;
         }
+        self.other_size = Some(size);
         self.phase = Phase::Retry(now + RESIZE_RETRY_DELAY);
+    }
+    /// The size the page shows instead of the one asked for since its last answer.
+    pub fn other_size(&self) -> Option<[u32; 2]> {
+        self.other_size
     }
     /// One allocator for document and activation requests; late IDs cannot alias.
     pub fn reserve_id(&mut self) -> Option<i32> {
@@ -211,6 +219,7 @@ impl Readiness {
     /// The capture `id`, one of [`Self::reserve_id`], showed what was asked for.
     pub fn answered(&mut self, id: i32) {
         self.answered = self.answered.max(id);
+        self.other_size = None;
     }
     pub fn waiting_for_draw(&self) -> bool {
         matches!(self.phase, Phase::WaitingDraw(_))
@@ -417,9 +426,9 @@ mod tests {
         let mut at = Duration::ZERO;
         let mut old = state.request(at, 0).unwrap();
         for _ in 0..400 {
-            state.captured_other_size(old.id + 1, at);
+            state.captured_other_size(old.id + 1, [9, 9], at);
             assert!(state.expected(old.id).is_some(), "a late result");
-            state.captured_other_size(old.id, at);
+            state.captured_other_size(old.id, [9, 9], at);
             assert!(state.request(at, 0).is_none(), "the browser needs a moment");
             at += RESIZE_RETRY_DELAY;
             let next = state.request(at, 0).unwrap();
