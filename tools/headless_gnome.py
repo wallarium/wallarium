@@ -374,7 +374,7 @@ def main():
     parser.add_argument("--engine", type=Path)
     parser.add_argument("--project", type=Path)
     parser.add_argument("--extension", type=Path,
-                        default=Path(__file__).resolve().parents[1] / "dist/gnome" / UUID)
+                        default=Path(__file__).resolve().parents[1] / "crates/wlr-gui/data/gnome")
     parser.add_argument("--keep", action="store_true", help="keep the private tree with the logs")
     parser.add_argument("--watch", metavar="BUS", help=argparse.SUPPRESS)
     options = parser.parse_args()

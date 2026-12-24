@@ -59,6 +59,25 @@ remove() {
 	fi
 }
 
+# Remove $1 from the data directory, and the folders above it that this leaves empty.
+remove_data() {
+	{ [ -e "$1" ] || [ -L "$1" ]; } || return 0
+	remove "$1"
+	dir=$(dirname "$1")
+	while [ "$dir" != "$data_home" ] && rmdir "$dir" 2>/dev/null; do dir=$(dirname "$dir"); done
+}
+
+# Remove the whole folder $1, naming first what in it is not as in the folder $2 of the release.
+remove_folder() {
+	if [ -d "$1" ] && [ ! -L "$1" ]; then
+		find "$1" ! -type d | while IFS= read -r file; do
+			if [ -n "$release" ] && [ ! -L "$file" ] && cmp -s "$file" "$release/$2/${file##*/}"; then continue; fi
+			say "removing $file too: changed or added since the installation"
+		done
+	fi
+	remove_data "$1"
+}
+
 # The release the launcher runs, if it is one of ours.
 release=''
 if [ -f "$launcher" ]; then
@@ -81,29 +100,31 @@ else
 	warn "systemctl not found; the service was not stopped"
 fi
 
+# First what goes in any case, so that gui-uninstall does not report it as left in place.
+remove_folder "$data_home/gnome-shell/extensions/wallarium@wallarium.github.io" \
+	share/gnome-shell/extensions/wallarium@wallarium.github.io
+remove_folder "$data_home/plasma/wallpapers/io.github.wallarium" share/gui/plasma
+remove "$data_home/wallarium/install.json"
+if [ -z "$release" ] || [ "$purge" = 1 ]; then
+	remove_data "$data_home/icons/hicolor/scalable/apps/wallarium.svg"
+	for size in 22 32 48 64 128 256; do
+		remove_data "$data_home/icons/hicolor/${size}x${size}/apps/wallarium.png"
+	done
+fi
 python=$(command -v python3 2>/dev/null || true)
 if [ -n "$release" ] && [ -n "$python" ] && [ -f "$release/share/installer/package.py" ]; then
 	set -- gui-uninstall
 	if [ -f "$niri_config" ] && grep -qF "$NIRI_BEGIN" "$niri_config"; then set -- "$@" --niri-autostart; fi
 	"$python" -I -B "$release/share/installer/package.py" "$@" || warn "gui-uninstall failed; removing the menu entries directly"
 fi
-# Whatever gui-uninstall left: entries that point into our releases, our icons, install records.
+# Whatever gui-uninstall left: entries that point into our releases, install records.
 for name in wallarium-picker.desktop wallarium-tray.desktop; do
 	entry=$data_home/applications/$name
-	if [ -f "$entry" ] && grep -q "^X-Wallarium-Release=$opt/releases/" "$entry"; then remove "$entry"; fi
+	if [ -f "$entry" ] && grep -q "^X-Wallarium-Release=$opt/releases/" "$entry"; then remove_data "$entry"; fi
 done
-if [ -z "$release" ] || [ "$purge" = 1 ]; then
-	remove "$data_home/icons/hicolor/scalable/apps/wallarium.svg"
-	for size in 22 32 48 64 128 256; do
-		remove "$data_home/icons/hicolor/${size}x${size}/apps/wallarium.png"
-	done
-fi
-remove "$data_home/gnome-shell/extensions/wallarium@wallarium.github.io"
-remove "$data_home/plasma/wallpapers/io.github.wallarium"
 # shellcheck source=packaging/linux/leftovers.sh
 . "$here/share/installer/leftovers.sh"
 remove_leftovers "$data_home/wallarium"
-remove "$data_home/wallarium/install.json"
 remove "$data_home/wallarium/engine-install-pending.json"
 remove "$data_home/wallarium/gui-install.json"
 remove "$data_home/wallarium/.gui-install.lock"

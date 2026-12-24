@@ -1,7 +1,7 @@
 //! The window snapshot a script inside the compositor hands over: facts about
 //! outputs and windows as JSON, version 1, produced by the KWin script
 //! (`kwin_layout.js`) and by the GNOME Shell extension
-//! (`dist/gnome/wallarium@wallarium.github.io/layoutFeed.js`).
+//! (`crates/wlr-gui/data/gnome/layoutFeed.js`).
 //!
 //! The classification keeps the snapshot's facts and decides here: a window
 //! covers an output when it is a normal window, dialog or utility window,

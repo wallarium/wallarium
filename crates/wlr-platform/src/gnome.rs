@@ -1,5 +1,5 @@
 //! GNOME on Wayland: what the engine and its GNOME Shell extension
-//! (`dist/gnome/wallarium@wallarium.github.io`) say to each other.
+//! (`crates/wlr-gui/data/gnome`) say to each other.
 //!
 //! Mutter has no layer shell, and an ordinary client cannot go below other
 //! windows. So the background is an xdg toplevel tagged with the output it

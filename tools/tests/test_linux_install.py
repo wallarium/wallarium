@@ -587,22 +587,79 @@ exec /bin/rm "$@"
                 done = self.run_script("install.sh", "--no-start", *options, PATH=path)
                 self.assertEqual("package binutils" in done.stderr, required, done.stderr)
 
-    def test_the_gnome_extension_goes_only_where_gnome_shell_is(self):
+    def test_the_gnome_extension_is_installed_updated_and_removed(self):
         extension = self.home / ".local/share/gnome-shell/extensions/wallarium@wallarium.github.io"
+        # Where GNOME Shell is not on the PATH the extension is still there, for a GNOME that comes later.
+        done = self.run_script("install.sh", "--no-cef", "--no-start", "--skip-checks",
+                               PATH=self.path_without("gnome-shell"))
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertNotIn("gnome-extensions enable", done.stdout)
+        shutil.rmtree(extension)
         (self.stub / "gnome-shell").write_text("#!/bin/sh\nexit 1\n")
         (self.stub / "gnome-shell").chmod(0o755)
         done = self.install()
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertEqual(json.loads((extension / "metadata.json").read_text())["uuid"], extension.name)
         self.assertIn("log out and in", done.stdout)
-        self.assertIn(f"gnome-extensions enable {extension.name}", done.stdout)
-        # Unchanged files need no new login; a stale file does not survive.
+        # In the summary at the end, not among the notes of a step.
+        summary = done.stdout.split(" installed:\n")[1]
+        self.assertIn("  log out and in", summary)
+        self.assertIn(f"  gnome-extensions enable {extension.name}\n", summary)
+        self.assertNotRegex(done.stdout, "note: .*gnome-extensions")
+        # Unchanged files need no new login.
         self.assertNotIn("log out and in", self.install().stdout)
-        (extension / "old.js").touch()
-        self.assertIn("log out and in", self.install().stdout)
-        self.assertFalse((extension / "old.js").exists())
+        # The archive's uninstall.sh takes the whole directory, also what gui-uninstall leaves to the user.
+        (extension / "extension.js").write_text("// mine\n")
+        (extension / "notes.txt").touch()
+        done = self.run_script("uninstall.sh")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        named = re.findall(r"^removing (.*) too: ", done.stdout, re.MULTILINE)
+        self.assertEqual(set(named), {str(extension / "extension.js"), str(extension / "notes.txt")})
+        self.assertNotIn("left in place", done.stdout)
+        # Nothing is left, not even an empty folder.
+        self.assertFalse((self.home / ".local/share").exists() and list((self.home / ".local/share").iterdir()))
+
+    def test_uninstall_takes_a_link_and_not_its_target(self):
+        extension = self.home / ".local/share/gnome-shell/extensions/wallarium@wallarium.github.io"
+        self.assertEqual(self.install().returncode, 0)
+        checkout = self.home / "checkout"
+        shutil.move(extension, checkout)
+        extension.symlink_to(checkout)
         self.assertEqual(self.run_script("uninstall.sh").returncode, 0)
-        self.assertFalse(extension.exists())
+        self.assertFalse(extension.is_symlink())
+        self.assertEqual(len(list(checkout.iterdir())), 4)
+
+    def test_folders_that_the_user_keeps_elsewhere_stay_links(self):
+        folders = (".local/bin", ".local/share", ".config/systemd/user")
+        for name in folders:
+            (self.home / "dotfiles" / name).mkdir(parents=True)
+            (self.home / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.home / name).symlink_to(self.home / "dotfiles" / name)
+        for name in ("install.sh", "uninstall.sh"):
+            done = self.install() if name == "install.sh" else self.run_script(name)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertEqual([folder for folder in folders if not (self.home / folder).is_symlink()], [])
+            files = [path for path in (self.home / "dotfiles").rglob("*") if not path.is_dir()]
+            self.assertEqual(bool(files), name == "install.sh", files)
+
+    def test_what_gui_install_refuses_is_refused_before_the_engine_is_switched(self):
+        extension = self.home / ".local/share/gnome-shell/extensions/wallarium@wallarium.github.io"
+        extension.parent.mkdir(parents=True)
+        extension.write_text("a file")
+        done = self.install()
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn(f"not a directory: {extension}", done.stderr)
+        self.assertFalse((self.home / ".local/bin/wallarium-session").exists())
+        self.assertFalse((self.stub / "systemctl.log").exists())
+        # A link in the same place is no reason to refuse.
+        extension.unlink()
+        checkout = self.home / "checkout"
+        checkout.mkdir()
+        extension.symlink_to(checkout)
+        done = self.install()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue((extension / "extension.js").is_file() and not extension.is_symlink())
+        self.assertEqual(list(checkout.iterdir()), [])
 
     def test_a_cef_archive_with_a_wrong_sha256_installs_nothing(self):
         fake = self.dir / "fake-cef.tar.bz2"

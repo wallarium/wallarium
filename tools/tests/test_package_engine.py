@@ -945,6 +945,16 @@ class FirstInstall(InstallFixture):
             self.assertEqual((self.new / engine.RELEASE_TEMPLATES / name).read_bytes(), (DIST / name).read_bytes())
         self.assertFalse((self.new / "licenses").exists())
 
+    def test_the_documented_command_takes_a_relative_target(self):
+        target = self.make_target()
+        env = {**os.environ, **self.environ}
+        env.pop("XDG_CONFIG_HOME", None)
+        env.pop("XDG_DATA_HOME", None)
+        done = subprocess.run(["/usr/bin/python3", str(TOOLS / "package.py"), "engine-install", "--release-dir",
+                               self.new.name, "--from-target", target.name, "--systemctl", str(self.systemctl),
+                               "--dry-run"], cwd=target.parent, capture_output=True, text=True, env=env, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
     def test_first_install_dry_run_changes_nothing(self):
         self.make_release(self.new.name)
         before = snapshot(self.home)

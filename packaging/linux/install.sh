@@ -5,7 +5,7 @@
 #   ~/.config/systemd/user/wallarium.service    user unit, not enabled
 #   ~/.local/share/wallarium/install.json       paths the manager, picker and tray read
 #   ~/.local/share/plasma/wallpapers/...        wallpaper type for KDE Plasma
-#   ~/.local/share/gnome-shell/extensions/wallarium@wallarium.github.io   only where GNOME Shell is installed
+#   ~/.local/share/gnome-shell/extensions/...   extension for GNOME Shell, not switched on
 #   ~/.local/share/wallarium/runtime/cef158-*   browser runtime for Web wallpapers (unless --no-cef)
 # Running it again, from this or a newer archive, updates the installation.
 set -eu
@@ -26,7 +26,6 @@ DOWNLOAD_LIMIT=100
 # The browser runtime of releases before 0.1.0, which do not name it in release-info.json.
 CEF_BEFORE_0_1_0=135.0.17
 UNIT=wallarium.service
-GNOME_EXTENSION=wallarium@wallarium.github.io
 GUI_LINKS='wallarium wallarium-picker wallarium-tray'
 
 say() { printf '%s\n' "$*"; }
@@ -402,6 +401,16 @@ completed=$("$python" -I -c 'import json, sys; print(json.load(open(sys.argv[1])
 	"$data_home/wallarium/gui-install.json" 2>/dev/null || true)
 installer=$release/share/installer/package.py
 
+gui_install() {
+	set -- "$@" --release-dir "$release"
+	[ "$with_cef" = 0 ] || set -- "$@" --cef-runtime "$cef_dir"
+	[ "$niri" = 0 ] || set -- "$@" --niri-autostart
+	[ "$start" = 1 ] || set -- "$@" --tray-autostart off --no-tray-restart
+	"$python" -I -B "$installer" gui-install "$@"
+}
+# What stands in the way of the second step has to be known before the first one switches the engine.
+gui_install --check || die "gui-install would fail; the engine and the menu entries are as they were"
+
 engine_start=$start
 if [ "$start" = 1 ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
 	engine_start=0
@@ -436,11 +445,10 @@ if ! "$python" -I -B "$installer" "$@" 2>"$work/engine.err"; then
 	die "engine-install failed"
 fi
 
-set -- gui-install --release-dir "$release"
-[ "$with_cef" = 0 ] || set -- "$@" --cef-runtime "$cef_dir"
-[ "$niri" = 0 ] || set -- "$@" --niri-autostart
-[ "$start" = 1 ] || set -- "$@" --tray-autostart off --no-tray-restart
-"$python" -I -B "$installer" "$@" || die "gui-install failed"
+if ! gui_install 2>"$work/gui.err"; then
+	cat "$work/gui.err" >&2
+	die "gui-install failed"
+fi
 
 for name in $GUI_LINKS; do
 	link=$bin_dir/$name
@@ -452,20 +460,6 @@ for name in $GUI_LINKS; do
 	fi
 	ln -sfn "$release/bin/$name" "$link"
 done
-
-# GNOME shows a wallpaper only through the extension. The Shell reads extensions at login, and
-# switching one on is the user's choice.
-gnome=''
-if command -v gnome-shell >/dev/null 2>&1; then
-	extension=$data_home/gnome-shell/extensions/$GNOME_EXTENSION
-	gnome=current
-	if ! diff -r "$release/share/gnome-shell/extensions/$GNOME_EXTENSION" "$extension" >/dev/null 2>&1; then
-		gnome=new
-		mkdir -p "$(dirname "$extension")"
-		rm -rf "$extension"
-		cp -R "$release/share/gnome-shell/extensions/$GNOME_EXTENSION" "$extension"
-	fi
-fi
 
 # Keep this release and the last one installed completely before it. Without a record of that one, or
 # when this release is installed again, it is not known which of the others to keep: all of them stay.
@@ -512,13 +506,11 @@ case ":${XDG_CURRENT_DESKTOP:-}:" in
 	say "  to see the desktop icons over the wallpaper, switch them on in Wallarium: Settings,"
 	say "  \"Desktop icons in KDE Plasma\""
 	;;
+*:GNOME:*) say "  at login: https://github.com/wallarium/wallarium/blob/main/docs/user/install.md#gnome" ;;
 *) say "  at login: https://github.com/wallarium/wallarium/blob/main/docs/user/install.md#start-with-your-session" ;;
 esac
-if [ -n "$gnome" ]; then
-	say "GNOME (49 or newer) needs the Wallarium extension, installed in $extension:"
-	[ "$gnome" = current ] || say "  log out and in, so that GNOME loads it"
-	say "  gnome-extensions enable $GNOME_EXTENSION"
-fi
+# What gui-install leaves to the user: the GNOME extension.
+cat "$work/gui.err"
 say "Choose wallpapers in Wallarium from the applications menu (wallarium-picker)."
 say "Remove: ./uninstall.sh"
 # Wallpapers that are not shown, with what to do; the installation itself is complete.
