@@ -61,3 +61,20 @@ fn idle_monitor_without_the_protocol_is_unavailable() {
     wait_for(&monitor, None, "unavailable");
     display.assert_quiet(Duration::from_millis(100));
 }
+
+/// Refused once, the monitor does not ask this compositor again.
+#[test]
+fn idle_monitor_asks_the_next_compositor_after_a_refusal() {
+    let display = Display::new("idle-refused");
+    let monitor = start(&display);
+    let mut compositor = display.accept();
+    subscription(&mut compositor);
+    wait_for(&monitor, Some(false), "connected");
+    compositor.refuse();
+    drop(compositor);
+    wait_for(&monitor, None, "disconnected");
+    drop(display.accept());
+    let mut next = display.accept();
+    subscription(&mut next);
+    wait_for(&monitor, Some(false), "connected");
+}

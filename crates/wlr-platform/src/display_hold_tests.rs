@@ -1,90 +1,23 @@
-//! Both holds against a server played by the test: on a socket pair, and for
-//! the reconnecting Wayland hold on a listening socket.
+//! The hold against a display server played by the test on a listening socket.
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
-use x11rb::protocol::xproto::{Screen, Setup};
-use x11rb::rust_connection::{DefaultStream, RustConnection};
-use x11rb::x11_utils::Serialize;
+use super::{DisplayHoldError, linux};
+use crate::display_session::{DisplaySession, Protocol};
 
-use super::{
-    DisplayHoldError,
-    linux::{hold_wayland, hold_x11},
-};
-use crate::wayland_session::WaylandSession;
-
-fn hold_socket(socket: PathBuf) -> Result<(), DisplayHoldError> {
-    hold_wayland(WaylandSession::connect(socket)?)
-}
-
-/// A fake X server on one end of a socket pair: reads the setup request,
-/// answers with a minimal one-screen setup and returns the server end.
-fn connected() -> (RustConnection, UnixStream) {
-    let (client, mut server) = UnixStream::pair().expect("socket pair");
-    let accept = std::thread::spawn(move || {
-        let mut request = [0_u8; 12];
-        server.read_exact(&mut request).expect("setup request");
-        let setup = Setup {
-            status: 1,
-            protocol_major_version: 11,
-            resource_id_mask: 0x001f_ffff,
-            roots: vec![Screen::default()],
-            ..Setup::default()
-        };
-        let mut reply = setup.serialize();
-        let words = u16::try_from((reply.len() - 8) / 4).expect("setup length");
-        reply[6..8].copy_from_slice(&words.to_ne_bytes());
-        server.write_all(&reply).expect("setup reply");
-        server
-    });
-    let (stream, _) = DefaultStream::from_unix_stream(client).expect("client stream");
-    let connection = RustConnection::connect_to_stream(stream, 0).expect("fake X setup");
-    (connection, accept.join().expect("fake server"))
-}
-
-#[test]
-fn display_hold_x11_returns_when_the_server_closes_the_connection() {
-    let (connection, server) = connected();
-    let closer = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        drop(server);
-    });
-    hold_x11(&connection).expect("a closed display ends the hold");
-    closer.join().expect("closer");
-}
-
-#[test]
-fn display_hold_x11_a_stray_event_does_not_end_the_hold() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let (connection, mut server) = connected();
-    let closed = std::sync::Arc::new(AtomicBool::new(false));
-    let flag = std::sync::Arc::clone(&closed);
-    let closer = std::thread::spawn(move || {
-        // MappingNotify (34): every client receives it unselected.
-        let mut event = [0_u8; 32];
-        event[0] = 34;
-        server.write_all(&event).expect("event");
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        flag.store(true, Ordering::SeqCst);
-        drop(server);
-    });
-    hold_x11(&connection).expect("the hold outlives events and ends at close");
-    assert!(
-        closed.load(Ordering::SeqCst),
-        "the hold ended before the close"
-    );
-    closer.join().expect("closer");
+fn hold_socket(socket: PathBuf, protocol: Protocol) -> Result<(), DisplayHoldError> {
+    linux::hold(DisplaySession::connect(socket, protocol))
 }
 
 /// How long a hold that must go on is watched for returning.
 const STILL_HELD: Duration = Duration::from_millis(300);
 const WAIT: Duration = Duration::from_secs(10);
 
-/// A Wayland display in a directory of its own, and a hold on it.
+/// A display in a directory of its own, and a hold on it.
 struct Held {
     directory: PathBuf,
     listener: UnixListener,
@@ -100,11 +33,11 @@ impl Drop for Held {
 }
 
 fn hold(test: &str) -> Held {
-    hold_at(test, |socket| socket)
+    hold_at(test, Protocol::Wayland, |socket| socket)
 }
 
 /// `display` names the path the hold is given for the listening socket.
-fn hold_at(test: &str, display: impl FnOnce(PathBuf) -> PathBuf) -> Held {
+fn hold_at(test: &str, protocol: Protocol, display: impl FnOnce(PathBuf) -> PathBuf) -> Held {
     let directory =
         std::env::temp_dir().join(format!("wlr-display-hold-{test}-{}", std::process::id()));
     std::fs::create_dir(&directory).expect("test directory");
@@ -113,7 +46,7 @@ fn hold_at(test: &str, display: impl FnOnce(PathBuf) -> PathBuf) -> Held {
     let (sender, ended) = mpsc::channel();
     let display = display(socket);
     std::thread::spawn(move || {
-        let _ = sender.send(hold_socket(display));
+        let _ = sender.send(hold_socket(display, protocol));
     });
     let (first, _) = listener.accept().expect("the hold connects");
     Held {
@@ -215,7 +148,7 @@ fn display_hold_wayland_ends_when_a_new_session_takes_the_name() {
 /// `WAYLAND_DISPLAY` may name a link: the socket behind it tells the sessions apart.
 #[test]
 fn display_hold_wayland_ends_when_the_socket_behind_a_link_is_a_new_one() {
-    let mut held = hold_at("linked", |socket| {
+    let mut held = hold_at("linked", Protocol::Wayland, |socket| {
         let link = socket.with_file_name("link");
         std::os::unix::fs::symlink(&socket, &link).expect("link to the socket");
         link
@@ -228,25 +161,33 @@ fn display_hold_wayland_ends_when_the_socket_behind_a_link_is_a_new_one() {
     drop(next);
 }
 
+/// Killed by another client (`xkill`): the server and its session go on.
 #[test]
-fn display_hold_wayland_a_protocol_error_is_not_the_end_of_the_session() {
-    let mut held = hold("refused");
-    // wl_display.error (opcode 0): object 1, code 0, empty message.
-    for word in [1_u32, 24 << 16, 1, 0, 1, 0] {
-        held.first.write_all(&word.to_ne_bytes()).expect("event");
-    }
-    let ended = held.ended.recv_timeout(WAIT).expect("the hold ends");
-    assert!(
-        matches!(ended, Err(DisplayHoldError::Wayland(_))),
-        "{ended:?}"
-    );
+fn display_hold_x11_ends_with_the_server_and_not_with_its_connection() {
+    let x11 = Protocol::X11 {
+        display: 0,
+        screen: 0,
+    };
+    let mut held = hold_at("x11", x11, |socket| socket);
+    // MappingNotify, which every client gets unasked.
+    let mut event = [0; 32];
+    event[0] = 34;
+    held.first.write_all(&event).expect("event");
+    held.assert_held();
+    held.crash();
+    let (second, _) = held.listener.accept().expect("the hold connects again");
+    held.first = second;
+    held.assert_held();
+    held.end_session();
+    held.assert_ended();
 }
 
 #[test]
-fn display_hold_wayland_an_unreachable_display_is_an_error() {
-    let ended = hold_socket(std::env::temp_dir().join("wlr-display-hold-absent/wayland-0"));
+fn display_hold_an_unreachable_display_is_an_error() {
+    let socket = std::env::temp_dir().join("wlr-display-hold-absent/wayland-0");
+    let ended = hold_socket(socket, Protocol::Wayland);
     assert!(
-        matches!(ended, Err(DisplayHoldError::WaylandConnect(_))),
+        matches!(ended, Err(DisplayHoldError::Unreachable(_))),
         "{ended:?}"
     );
 }

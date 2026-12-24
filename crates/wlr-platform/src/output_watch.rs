@@ -1,18 +1,23 @@
 //! Desktop outputs as they come and go, for the manager's registry of seen
 //! monitors (decision `manager/output-registry`).
 //!
-//! On Linux, a dedicated thread owns its own Wayland connection, binds every
-//! `wl_output` (and its `xdg_output`) as the compositor announces it, and
-//! publishes the described outputs after each batch of events that changed
-//! them. When the compositor crashed and starts again on the same socket, the
-//! watch connects again (`crate::wayland_session`). The latest state is a
-//! snapshot; dropping the watch stops and joins the thread. On macOS, CoreGraphics notifications trigger an AppKit screen
-//! read on the main thread. Both watches are event-driven, so an idle desktop
-//! costs no wake. Other window systems have no watch ([`OutputWatch::start`]
-//! fails); the manager then learns outputs from one-shot enumerations.
+//! On Linux, a dedicated thread owns its own connection to the display. On
+//! Wayland it binds every `wl_output` (and its `xdg_output`) as the compositor
+//! announces it; in an X11 session it reads the RandR outputs again after each
+//! change. It publishes the described outputs after each batch of events that
+//! changed them. It also says what became of the session: when the display
+//! server crashed and starts again on the same socket, the watch connects
+//! again, and when nobody listens there any more, the session is over
+//! (`crate::display_session`). The latest state is a snapshot; dropping the
+//! watch stops and joins the thread. On macOS, CoreGraphics notifications
+//! trigger an AppKit screen read on the main thread. Every watch is
+//! event-driven, so an idle desktop costs no wake. Other window systems have no
+//! watch ([`OutputWatch::start`] fails); the manager then learns outputs from
+//! one-shot enumerations.
 
 #[cfg(target_os = "linux")]
 use std::{
+    cell::Cell,
     io,
     net::Shutdown,
     ops::ControlFlow,
@@ -34,9 +39,13 @@ use wayland_client::{
 
 use crate::OutputDescription;
 #[cfg(target_os = "linux")]
-use crate::outputs::{RawMode, RawOutput, describe, non_empty};
+use crate::outputs::{RawMode, RawOutput, describe, describe_x11, non_empty};
 #[cfg(target_os = "linux")]
-use crate::{OutputTransform, OutputsError, output_watch_rules, wayland_session::WaylandSession};
+use crate::{
+    OutputTransform, OutputsError,
+    display_session::{DisplayError, DisplaySession, Ended, Lost, Protocol},
+    output_watch_rules,
+};
 
 #[cfg(target_os = "macos")]
 pub use crate::appkit_output_watch::OutputWatch;
@@ -60,13 +69,15 @@ pub struct OutputsSnapshot {
 /// What a watch knows about the outputs.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum WatchedOutputs {
-    /// Nothing: before the first complete round, or after the watch failed.
+    /// Nothing: before the first complete round, or while the display server
+    /// refuses this client.
     #[default]
     Unknown,
-    /// The compositor closed the connection and starts again on the same
+    /// The display server closed the connection and starts again on the same
     /// socket, but has not answered yet.
     CompositorLost,
-    /// The compositor is gone for good, and the watch ended with the session.
+    /// The display server is gone for good, or was already when the watch
+    /// started, and the watch ended with the session.
     SessionOver,
     /// The connected outputs.
     Connected(Vec<OutputDescription>),
@@ -75,9 +86,15 @@ pub enum WatchedOutputs {
 /// Owns the watch thread; dropping it stops the thread.
 #[cfg(target_os = "linux")]
 pub struct OutputWatch {
-    stop: UnixStream,
-    join: Option<JoinHandle<()>>,
+    /// None when the session was over before the watch began.
+    thread: Option<Thread>,
     latest: Arc<Mutex<Latest>>,
+}
+
+#[cfg(target_os = "linux")]
+struct Thread {
+    stop: UnixStream,
+    join: JoinHandle<()>,
 }
 
 /// What the thread published last, and the connection it was read from.
@@ -85,12 +102,12 @@ pub struct OutputWatch {
 #[derive(Default)]
 struct Latest {
     snapshot: OutputsSnapshot,
-    connection: Option<Connection>,
+    connection: Option<UnixStream>,
 }
 
 #[cfg(target_os = "linux")]
 impl Latest {
-    /// The answer at this moment. A compositor that has closed the connection
+    /// The answer at this moment. A display server that has closed the connection
     /// is lost even if the thread has not come to read that yet: whoever asks
     /// because another client of it has just ended gets the answer that the
     /// end already implies. Only the answer says so. The change itself, with
@@ -116,29 +133,37 @@ pub struct OutputWatch {
 
 #[cfg(target_os = "linux")]
 impl OutputWatch {
-    /// Connects to the Wayland display and starts watching. `wake`, if any,
-    /// is woken after every change of the snapshot.
+    /// Connects to the display of this session, Wayland or X11, and starts
+    /// watching. `wake`, if any, is woken after every change of the snapshot.
+    /// When nobody listens on the display the environment names, its session is
+    /// over, and that is all the watch says.
     ///
     /// # Errors
-    /// [`OutputsError::NoDisplay`] without a reachable Wayland display (an
-    /// X11 session included: it has no watch), [`OutputsError::Io`] when the
-    /// thread cannot be created. A connection lost later shows in the
+    /// [`OutputsError::NoDisplay`] when the environment names no display of
+    /// this machine or it cannot be tried, [`OutputsError::Io`] when the thread
+    /// cannot be created. What happens to the connection later shows in the
     /// snapshot.
     pub fn start(wake: Option<std::task::Waker>) -> Result<Self, OutputsError> {
-        if crate::backend::Backend::from_env() == crate::backend::Backend::X11 {
-            return Err(OutputsError::NoDisplay {
-                backend: "Wayland",
-                source: "an X11 session has no output watch".into(),
-            });
+        match DisplaySession::from_env() {
+            Ok(session) => Self::watch(session, wake).map_err(OutputsError::Io),
+            Err(DisplayError::Gone(_)) => Ok(Self::over()),
+            Err(error) => Err(OutputsError::NoDisplay {
+                backend: crate::backend::Backend::from_env().name(),
+                source: Box::new(error),
+            }),
         }
-        let session = WaylandSession::from_env().map_err(|error| OutputsError::NoDisplay {
-            backend: "Wayland",
-            source: Box::new(error),
-        })?;
-        Self::watch(session, wake).map_err(OutputsError::Io)
     }
 
-    fn watch(session: WaylandSession, wake: Option<std::task::Waker>) -> io::Result<Self> {
+    fn over() -> Self {
+        let mut latest = Latest::default();
+        output_watch_rules::publish(&mut latest.snapshot, WatchedOutputs::SessionOver);
+        Self {
+            thread: None,
+            latest: Arc::new(Mutex::new(latest)),
+        }
+    }
+
+    fn watch(session: DisplaySession, wake: Option<std::task::Waker>) -> io::Result<Self> {
         let (stop, stopped) = UnixStream::pair()?;
         let latest = Arc::new(Mutex::new(Latest::default()));
         let published = Arc::clone(&latest);
@@ -154,29 +179,48 @@ impl OutputWatch {
                         }
                     }
                 };
-                let ended = session.follow(&stopped, |connection| {
+                let connected = |outputs| publish(WatchedOutputs::Connected(outputs));
+                let protocol = session.protocol();
+                let ended = session.follow(&stopped, |stream| {
+                    let connection = stream.try_clone().map_err(|_| Lost::Refused)?;
                     published
                         .lock()
                         .expect("output snapshot poisoned")
-                        .connection = Some(connection.clone());
-                    watch_connection(connection, &stopped, |outputs| {
-                        publish(WatchedOutputs::Connected(outputs));
-                    })
-                    .inspect_err(|_| publish(WatchedOutputs::CompositorLost))
+                        .connection = Some(connection);
+                    // A drop before this line did not see the connection.
+                    if is_stopped(&stopped) {
+                        return Ok(());
+                    }
+                    let watched = match protocol {
+                        Protocol::Wayland => watch_wayland(stream, &stopped, connected),
+                        Protocol::X11 { display, screen } => {
+                            watch_x11(stream, display, screen, &stopped, connected)
+                        }
+                    };
+                    let Err(lost) = watched else {
+                        return Ok(());
+                    };
+                    // The drop shuts the connection down too.
+                    if is_stopped(&stopped) {
+                        return Ok(());
+                    }
+                    publish(match lost {
+                        Lost::Closed => WatchedOutputs::CompositorLost,
+                        Lost::Refused => WatchedOutputs::Unknown,
+                    });
+                    Err(lost)
                 });
-                publish(match ended {
-                    Ok(()) => WatchedOutputs::SessionOver,
-                    Err(_) => WatchedOutputs::Unknown,
-                });
+                if ended == Ended::SessionOver {
+                    publish(WatchedOutputs::SessionOver);
+                }
             })?;
         Ok(Self {
-            stop,
-            join: Some(join),
+            thread: Some(Thread { stop, join }),
             latest,
         })
     }
 
-    /// The snapshot as of now: a compositor that has closed the connection is
+    /// The snapshot as of now: a display server that has closed the connection is
     /// lost even before the change is published.
     pub fn snapshot(&self) -> OutputsSnapshot {
         self.latest.lock().expect("output snapshot poisoned").now()
@@ -207,20 +251,93 @@ fn unsupported() -> crate::OutputsError {
 #[cfg(target_os = "linux")]
 impl Drop for OutputWatch {
     fn drop(&mut self) {
-        let _ = self.stop.shutdown(Shutdown::Both);
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
+        let Some(Thread { stop, join }) = self.thread.take() else {
+            return;
+        };
+        let _ = stop.shutdown(Shutdown::Both);
+        // An X server can keep a client waiting for an answer, one another
+        // client has grabbed say; the thread does not look at `stop` then.
+        if let Ok(latest) = self.latest.lock()
+            && let Some(connection) = &latest.connection
+        {
+            let _ = connection.shutdown(Shutdown::Both);
         }
+        let _ = join.join();
     }
 }
 
+/// Whether the owner has asked the thread to stop.
 #[cfg(target_os = "linux")]
-/// Publishes the outputs of one connection until `stop` becomes readable.
-fn watch_connection(
-    connection: &Connection,
+fn is_stopped(stop: &UnixStream) -> bool {
+    crate::wayland_watch::hung_up(stop)
+}
+
+/// Publishes the RandR outputs of one X11 connection until `stop` becomes
+/// readable.
+#[cfg(target_os = "linux")]
+fn watch_x11(
+    stream: UnixStream,
+    display: u16,
+    screen: usize,
+    stop: &UnixStream,
+    publish: impl Fn(Vec<OutputDescription>),
+) -> Result<(), Lost> {
+    use crate::x11;
+    use x11rb::{
+        connection::Connection as _,
+        protocol::{Event, xproto::AtomEnum},
+    };
+
+    let connection = x11::connect_over(stream, display, screen)?;
+    // `connect_over` admits only a screen the server has.
+    let root = connection.setup().roots[screen].root;
+    let changed = Cell::new(false);
+    let mut subscribed = false;
+    x11::follow_events(
+        &connection,
+        stop,
+        |event| {
+            let relevant = match event {
+                Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) => true,
+                // The scale. Other properties of the root change with every
+                // focused window.
+                Event::PropertyNotify(event) => event.atom == u32::from(AtomEnum::RESOURCE_MANAGER),
+                _ => false,
+            };
+            if relevant {
+                changed.set(true);
+            }
+        },
+        || {
+            if !subscribed {
+                x11::require_randr(&connection)?;
+                x11::watch_root(&connection, root)?;
+                subscribed = true;
+            } else if !changed.replace(false) {
+                return Ok(false);
+            }
+            let scale = x11::scale120(&connection, root)?;
+            let outputs = x11::outputs(&connection, root)?;
+            publish(
+                outputs
+                    .into_iter()
+                    .map(|output| describe_x11(output, scale))
+                    .collect(),
+            );
+            Ok(true)
+        },
+    )
+}
+
+/// Publishes the outputs of one Wayland connection until `stop` becomes
+/// readable.
+#[cfg(target_os = "linux")]
+fn watch_wayland(
+    stream: UnixStream,
     stop: &UnixStream,
     mut publish: impl FnMut(Vec<OutputDescription>),
-) -> io::Result<()> {
+) -> Result<(), Lost> {
+    let connection = Connection::from_socket(stream).map_err(|_| Lost::Refused)?;
     let queue = connection.new_event_queue::<Watch>();
     let qh = queue.handle();
     let display = connection.display();
@@ -232,12 +349,13 @@ fn watch_connection(
         dirty: false,
     };
     display.sync(&qh, SyncPhase::Globals);
-    crate::wayland_watch::run(connection, queue, stop, &mut state, |state| {
+    crate::wayland_watch::run(&connection, queue, stop, &mut state, |state| {
         if state.ready && std::mem::take(&mut state.dirty) {
             publish(state.describe());
         }
         ControlFlow::Continue(())
     })
+    .map_err(|_| crate::wayland_watch::lost(&connection))
 }
 
 #[cfg(target_os = "linux")]

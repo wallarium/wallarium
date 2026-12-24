@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::wayland_session::WaylandSession;
+use crate::display_session::{DisplaySession, Protocol};
 
 pub(crate) const WAIT: Duration = Duration::from_secs(10);
 const DISPLAY: u32 = 1;
@@ -123,18 +123,26 @@ impl Display {
         }
     }
 
-    pub(crate) fn session(&self) -> WaylandSession {
-        WaylandSession::connect(self.directory.join("wayland-0")).expect("the display")
+    pub(crate) fn session(&self) -> DisplaySession {
+        self.session_of(Protocol::Wayland)
+    }
+
+    pub(crate) fn session_of(&self, protocol: Protocol) -> DisplaySession {
+        DisplaySession::connect(self.directory.join("wayland-0"), protocol).expect("the display")
     }
 
     /// The compositor accepts the next client.
     pub(crate) fn accept(&self) -> Compositor {
+        Compositor::new(self.accept_stream())
+    }
+
+    pub(crate) fn accept_stream(&self) -> UnixStream {
         let deadline = Instant::now() + WAIT;
         loop {
             match self.listener.accept() {
                 Ok((stream, _)) => {
                     stream.set_nonblocking(false).expect("blocking");
-                    return Compositor::new(stream);
+                    return stream;
                 }
                 Err(error) => assert!(Instant::now() < deadline, "no client: {error}"),
             }

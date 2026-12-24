@@ -28,9 +28,14 @@ pub mod desktop;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod desktop_stacking;
 mod display_hold;
+#[cfg(target_os = "linux")]
+mod display_session;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "fake_compositor_tests.rs"]
 mod fake_compositor;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "fake_x_server_tests.rs"]
+mod fake_x_server;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod frame_requests;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -69,8 +74,6 @@ mod vblank;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod visual;
 mod wake;
-#[cfg(target_os = "linux")]
-mod wayland_session;
 #[cfg(target_os = "linux")]
 mod wayland_watch;
 #[cfg(target_os = "linux")]

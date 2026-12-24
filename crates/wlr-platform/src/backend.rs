@@ -17,6 +17,14 @@ pub(crate) enum Backend {
 }
 
 impl Backend {
+    /// The window system as error messages name it.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Wayland => "Wayland",
+            Self::X11 => "X11",
+        }
+    }
+
     /// The backend for this process environment.
     pub(crate) fn from_env() -> Self {
         Self::select(|name| std::env::var_os(name))

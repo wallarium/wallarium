@@ -47,7 +47,7 @@ mod window_snapshot;
 #[cfg(target_os = "linux")]
 mod wlr;
 #[cfg(target_os = "linux")]
-mod x11;
+pub(crate) mod x11;
 #[cfg(target_os = "linux")]
 mod x11_idle;
 
