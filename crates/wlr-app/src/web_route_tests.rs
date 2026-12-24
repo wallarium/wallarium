@@ -1,5 +1,6 @@
 //! One opt-in combined production playback-route and listener-reconnection proof.
 use super::*;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
     fs,
     io::Read,
@@ -26,6 +27,11 @@ fn server(arguments: &[&str], playback: Option<&mut WebPlayback>) -> Result<Stri
         playback,
     )
 }
+/// Only ends a command that hangs: on a busy machine starting Python alone took 2 s.
+const HANG: Duration = Duration::from_secs(60);
+/// How often a playback under test is served while a command runs.
+const PLAYBACK_TICK: Duration = Duration::from_millis(1);
+
 fn bounded_output(
     command: &mut Command,
     operation: &str,
@@ -41,13 +47,15 @@ fn bounded_output(
     let mut output = child.0.stdout.take().context("bounded command stdout")?;
     let flags = rustix::fs::fcntl_getfl(&output)?;
     rustix::fs::fcntl_setfl(&output, flags | rustix::fs::OFlags::NONBLOCK)?;
-    let until = Instant::now() + Duration::from_secs(2);
+    let exited = wlr_process::exit_watch::exit_fd(rustix::process::Pid::from_child(&child.0))?;
+    let until = Instant::now() + HANG;
     let mut bytes = Vec::new();
+    let mut ended = false;
     loop {
         let mut buffer = [0; 4096];
-        loop {
+        while !ended {
             match output.read(&mut buffer) {
-                Ok(0) => break,
+                Ok(0) => ended = true,
                 Ok(count) => bytes.extend_from_slice(&buffer[..count]),
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -71,11 +79,21 @@ fn bounded_output(
             anyhow::ensure!(status.success(), "{operation} failed: {status}");
             return Ok(String::from_utf8(bytes)?.trim().to_owned());
         }
-        anyhow::ensure!(Instant::now() < until, "{operation} exceeded2s");
+        let mut left = until.saturating_duration_since(Instant::now());
+        anyhow::ensure!(!left.is_zero(), "{operation} exceeded {HANG:?}");
         if let Some(playback) = playback.as_deref_mut() {
             playback.update()?;
+            left = left.min(PLAYBACK_TICK);
         }
-        std::thread::sleep(Duration::from_millis(1));
+        // More output or the exit; an ended pipe would be told again and again.
+        let mut watched = vec![PollFd::new(&exited, PollFlags::IN)];
+        if !ended {
+            watched.push(PollFd::new(&output, PollFlags::IN));
+        }
+        match poll(&mut watched, Some(&Timespec::try_from(left)?)) {
+            Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            Err(error) => return Err(std::io::Error::from(error).into()),
+        }
     }
 }
 

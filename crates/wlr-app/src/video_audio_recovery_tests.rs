@@ -1,6 +1,9 @@
 //! One automatic session recovery scenario; native execution is separately serialized.
 use super::*;
 
+/// Only ends a command that hangs: on a busy machine starting Python alone took 3 s.
+const HANG: &str = "60s";
+
 // Modules have no JSON index on this server. The exact sink's owner_module
 // supplies the numeric ID; complete module arguments independently identify it.
 fn recovery_module_identity(
@@ -10,7 +13,7 @@ fn recovery_module_identity(
     sink: &str,
 ) -> Result<&'static str> {
     let output = Command::new("/usr/bin/timeout")
-        .args(["3s", "/usr/bin/python3", "-I", "-c", r#"import json,re,sys
+        .args([HANG, "/usr/bin/python3", "-I", "-c", r#"import json,re,sys
 sink_name,module_id=sys.argv[1],int(sys.argv[2])
 sinks,modules=json.loads(sys.argv[3]),json.loads(sys.argv[4])
 assert isinstance(sinks,list) and isinstance(modules,list)
@@ -97,7 +100,7 @@ struct RecoveryRoute {
 impl RecoveryRoute {
     fn command(args: &[&str]) -> Result<String> {
         let output = Command::new("/usr/bin/timeout")
-            .args(["3s", "/usr/bin/pactl"])
+            .args([HANG, "/usr/bin/pactl"])
             .args(args)
             .output()?;
         anyhow::ensure!(
@@ -176,7 +179,7 @@ impl RecoveryRoute {
         // Parse in a bounded existing Python process: wlr-app has no JSON dependency.
         // Persist only the exact test PID's count, never the user's input inventory.
         let output = Command::new("/usr/bin/timeout")
-            .args(["3s", "/usr/bin/python3", "-c",
+            .args([HANG, "/usr/bin/python3", "-c",
                 "import json,sys; print(sum(str(x.get('properties',{}).get('application.process.id',''))==sys.argv[1] for x in json.loads(sys.argv[2])))"])
             .arg(std::process::id().to_string()).arg(inventory).output()?;
         anyhow::ensure!(
