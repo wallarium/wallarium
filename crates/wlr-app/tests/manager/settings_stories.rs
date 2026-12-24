@@ -44,6 +44,14 @@ fn file(first: &str, second: &str) -> String {
     format!("[monitor.A]\nwallpaper = \"{first}\"\n[monitor.B]\nwallpaper = \"{second}\"\n")
 }
 
+impl Drop for Story {
+    /// The thread of the file goes with the service, and with it what it watches.
+    fn drop(&mut self) {
+        self.directory_mode(0o700);
+        self.world.server().finish_settings(Instant::now());
+    }
+}
+
 fn setting(output: &str, setting: MonitorSetting) -> Change {
     Change::Monitor(
         MonitorName::Named(OneMonitor::parse(output).unwrap()),
@@ -111,6 +119,8 @@ impl Story {
             let _ = self.world.server().poll_settings(&stop);
             self.world.note_launches();
             self.world.step();
+            // The publisher of the loop does it after every pass.
+            self.world.server().settle_transactions();
             std::thread::sleep(Duration::from_millis(1));
         }
         self.world.launches - before
@@ -818,4 +828,116 @@ fn a_bad_wallpaper_of_the_file_stopped_before_its_picture_leads_back() {
     story.run(900);
     assert!(story.shows("A", &good), "{:?}", story.world.shows("A"));
     assert_eq!(story.in_file("A"), (broken, 44));
+}
+
+/// The bad wallpaper is chosen again for one of its two monitors, with a rate between:
+/// one process fails for both, and neither choice is in the file. What comes next is
+/// taken as ever.
+#[test]
+fn a_bad_choice_made_twice_is_undone_twice() {
+    for shared in [true, false] {
+        for passes in [0, 3, 10, 25] {
+            let mut story = Story::new(|world| {
+                let second = &world.good[usize::from(!shared)];
+                file(&place(&world.good[0]), &place(second))
+            });
+            let before = story.in_file("B").0;
+            let broken = place(&story.world.broken);
+            story.world.start_up.set(60);
+            story.change(choice(&["A", "B"], &broken));
+            story.run(passes);
+            story.change(rate(&["B"], 52));
+            story.run(passes);
+            story.change(choice(&["B"], &broken));
+            story.run(900);
+            let what = format!("shared {shared}, {passes} passes");
+            assert!(!story.text().contains(&broken), "{what}: {}", story.text());
+            assert_eq!(story.in_file("B"), (before.clone(), 52), "{what}");
+            assert_eq!(story.fps("B"), 52, "{what}");
+            story.change(rate(&["B"], 41));
+            story.run(400);
+            assert_eq!(story.in_file("B"), (before, 41), "{what}");
+            assert!(story.shows("B", &story.in_file("B").0), "{what}");
+        }
+    }
+}
+
+/// A wallpaper on A, and at once the same on A and B, where the process for both fails.
+/// Only that second change is undone: A keeps what was chosen for it before, and so
+/// does every later change of it.
+#[test]
+fn a_failed_change_leaves_the_choice_before_it() {
+    for passes in [0, 1, 4, 20] {
+        let mut story = Story::new(|_| "[monitor.A]\nwallpaper = \"none\"\n".into());
+        let good = place(&story.world.good[0]);
+        story.world.sick_groups = true;
+        story.world.start_up.set(3);
+        story.change(choice(&["A"], &good));
+        story.run(passes);
+        story.change(choice(&["A", "B"], &good));
+        story.run(900);
+        assert!(story.shows("A", &good), "{passes} passes: {}", story.text());
+        assert_eq!(story.in_file("A").0, good, "{passes} passes");
+        story.change(rate(&["A"], 44));
+        story.run(400);
+        assert!(story.shows("A", &good), "{passes} passes, then a rate");
+        assert_eq!(story.in_file("A"), (good.clone(), 44), "{passes} passes");
+    }
+}
+
+/// Each monitor of an undone change says so, also where a rate has followed at once,
+/// and until the next choice.
+#[test]
+fn every_monitor_of_an_undone_choice_says_why() {
+    for (rate_follows, passes) in [(false, 5), (true, 0), (true, 5)] {
+        let mut story = Story::new(|world| file(&place(&world.good[0]), &place(&world.good[1])));
+        let (good, broken) = (place(&story.world.good[0]), place(&story.world.broken));
+        story.world.start_up.set(30);
+        story.change(choice(&["A", "B"], &broken));
+        story.run(passes);
+        if rate_follows {
+            story.change(rate(&["B"], 44));
+        }
+        story.run(900);
+        let rejected = |story: &Story| {
+            let server = &story.world.fixture.server;
+            ["A", "B"].map(|output| server.rejections.wire(output).map(|said| said.project))
+        };
+        let expected = Some(broken.clone());
+        let what = format!("a rate {rate_follows}, {passes} passes");
+        assert_eq!(
+            rejected(&story),
+            [expected.clone(), expected.clone()],
+            "{what}"
+        );
+        story.change(rate(&["B"], 50));
+        story.run(400);
+        assert_eq!(rejected(&story)[1], expected, "{what}, and a rate");
+        story.change(choice(&["B"], &good));
+        story.run(400);
+        assert_eq!(rejected(&story), [expected, None], "{what}, and a choice");
+    }
+}
+
+/// A person tries one rate after the other. Each is a command of its own, however many
+/// there are: by a client, and in the file.
+#[test]
+fn many_rates_in_a_row_all_act() {
+    for by_client in [true, false] {
+        let mut story = Story::new(|world| file(&place(&world.good[0]), &place(&world.good[1])));
+        for value in 41..=55 {
+            if by_client {
+                story.change(rate(&["A"], value));
+            } else {
+                story.save(&[fps("A", value)]);
+            }
+            story.run(150);
+            assert_eq!(story.fps("A"), value, "by a client: {by_client}");
+            assert_eq!(story.in_file("A").1, value, "by a client: {by_client}");
+            let status = story.state();
+            assert_eq!(status, ConfigState::Saved {}, "{value}");
+            let server = &story.world.fixture.server;
+            assert!(server.launch_stop("A").is_none(), "{value}");
+        }
+    }
 }

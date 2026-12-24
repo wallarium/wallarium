@@ -55,6 +55,12 @@ impl Fixture {
     fn failed(&self, output: &str, revision: u64, code: RejectedCode) {
         let phase = TransactionPhase::Failed;
         self.desk.ended(output, revision, phase, None, Some(code));
+        // The service has gone back and has nothing on its way.
+        self.desk.judge(|_| Stand {
+            owed: None,
+            wanted: None,
+            progress: Progress::Shows,
+        });
     }
 }
 
@@ -204,18 +210,18 @@ fn a_change_that_fails_on_one_monitor_is_undone_on_all() {
     assert_eq!(fixture.settled(), GOOD);
 }
 
-/// Two quick choices: the first was never seen, so a failure of the second leads
-/// back to what the file says.
+/// Two quick changes: the second fails and is undone alone. The first is wanted again,
+/// and is written only once it was seen.
 #[test]
-fn a_choice_nobody_has_seen_goes_with_the_one_that_replaces_it() {
+fn a_failed_change_leaves_the_one_before_it() {
     let fixture = Fixture::new("replaced");
     fixture.accept(25, &["DP-1"], 4);
     fixture.failed("DP-1", 4, RejectedCode::Superseded);
     assert_eq!(fixture.settled(), GOOD, "not shown, not written");
     fixture.accept(26, &["DP-1"], 5);
-    assert_eq!(fixture.desk.state().pending.len(), 1);
     fixture.failed("DP-1", 6, RejectedCode::ActivationFailed);
-    assert_eq!(fixture.text(), GOOD);
+    assert!(fixture.text().contains("fps = 25"), "{}", fixture.text());
+    assert_eq!(fixture.settled(), GOOD);
 }
 
 /// A stop, a monitor that is unplugged and the end of the session leave a choice
@@ -226,7 +232,11 @@ fn a_choice_that_cannot_be_shown_now_is_written() {
     fixture.accept(25, &["DP-2"], 4);
     fixture.failed("DP-2", 4, RejectedCode::Superseded);
     fixture.desk.state().stale = false;
-    fixture.desk.follow_taken_over(|_| None);
+    fixture.desk.follow_taken_over(|_| Stand {
+        owed: None,
+        wanted: None,
+        progress: Progress::Rests,
+    });
     assert!(fixture.settled().contains("fps = 25"));
 
     let fixture = Fixture::new("recover");

@@ -334,6 +334,12 @@ impl Attempts {
         self.replace(of);
     }
 
+    /// A person asked for a change: the launches in a row count from here. What failed
+    /// in the last hour stays.
+    pub(super) fn asked_anew(&mut self) {
+        self.wanted.launches = LaunchBudget::default();
+    }
+
     /// An edit left the output with `of`. Another recipe is another try, but the
     /// failures of the last hour stay: whoever edits a wallpaper that crashes
     /// does not restart it for ever.

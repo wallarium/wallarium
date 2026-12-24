@@ -860,6 +860,45 @@ impl Server {
         );
     }
 
+    /// `output` does not show the `assignment` chosen for it since `revision`, because
+    /// the change was undone. What a rollback has said about it itself stays.
+    pub(super) fn note_rejected(
+        &mut self,
+        output: &str,
+        assignment: &Assignment,
+        revision: u64,
+        message: &str,
+    ) {
+        let project = assignment.project.display().to_string();
+        let said = self.rejections.rejected.get(output).is_some_and(|said| {
+            said.revision >= revision
+                && (&said.project, &said.preset) == (&project, &assignment.preset)
+        });
+        if said {
+            return;
+        }
+        let rejected = Rejected {
+            code: protocol::RejectedCode::ActivationFailed,
+            project,
+            preset: assignment.preset.clone(),
+            message: bounded_message(message),
+            revision,
+            at: Instant::now(),
+            back_to: self.attempts.get(output).map(|attempts| attempts.number()),
+        };
+        self.rejections.rejected.insert(output.to_owned(), rejected);
+        self.state.outputs.entry(output.to_owned()).or_default();
+    }
+
+    /// The service tries again what `output` showed before a rejected choice: that is
+    /// not the next choice.
+    pub(super) fn rejection_stays(&mut self, output: &str) {
+        let number = self.attempts.get(output).map(|attempts| attempts.number());
+        if let Some(rejected) = self.rejections.rejected.get_mut(output) {
+            rejected.back_to = number;
+        }
+    }
+
     /// Whether the showing process can satisfy the accepted assignment live.
     pub(super) fn output_shows_wanted_assignment(&self, name: &str) -> bool {
         (self.desired_group_of(name).is_none() || !self.launch_owed_for(name))

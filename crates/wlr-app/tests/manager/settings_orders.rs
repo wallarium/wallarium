@@ -5,7 +5,7 @@
 use super::*;
 
 /// Orders that once ended wrong.
-const KNOWN: [u64; 8] = [1001, 1026, 2010, 3008, 3038, 4026, 5032, 8020];
+const KNOWN: [u64; 9] = [1001, 1026, 2010, 3008, 3038, 4026, 5032, 8020, 26003];
 
 struct Random(u64);
 
