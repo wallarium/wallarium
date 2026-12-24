@@ -53,7 +53,7 @@ wallpapers and press **Set on …**. Everything else is in the library: click a 
 <summary><b>Other systems, web wallpapers, the signing key, installing by hand</b></summary>
 
 - **Ubuntu, Debian, Fedora, Arch and systems based on them** get packages from the signed Wallarium repository.
-- **Other distributions, or no root:** Wallarium goes into your home directory. To update, run the command again.
+- **Other distributions, or no root:** Wallarium goes into your home directory. To update, run the command again, ending in `sh -s -- --home` if you chose that yourself.
 - **Web wallpapers** need a browser: 120 MB more to download, or 340 MB in the home directory. The script asks whether you want it.
 
 The repository is signed with the key `not created yet`<!-- key fingerprint -->; the script shows the same
@@ -103,7 +103,7 @@ fast, takes little from your computer, and a wallpaper that fails does not cost 
 - **Video hardly touches the processor.** If the graphics card can, it decodes the usual formats, H.264, HEVC and AV1, itself, and the pictures stay in its memory. Our 4K video took 2 % of one core.
 - **The second time is faster.** Prepared effects and pictures are kept on disk, at most 640 MiB. An ordinary scene then opens in 0.3 s instead of 0.5 s.
 - **Going back to a recent wallpaper is almost instant.** The last eight wait, paused, for up to ten minutes; that suits a wallpaper for each workspace. They never take more than a quarter
-  of your memory and 3 GiB of video memory. [Which ones are kept](docs/user/configuration.md#recent-wallpapers)
+  of your memory. [Which ones are kept](docs/user/configuration.md#recent-wallpapers)
 - **The same wallpaper on several monitors is drawn once,** if its settings are the same. Only scenes that follow the mouse are drawn for each.
 - **A crash stays with one wallpaper.** Different wallpapers run in separate processes, so the others play on, and the one that crashed is started again.
 

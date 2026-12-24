@@ -47,11 +47,11 @@ checks these and the other system dependencies and lists anything missing, then:
 - puts the engine and its helpers in a versioned folder under `~/.local/opt/wallarium/releases/`;
 - installs the service launcher `~/.local/bin/wallarium-session` and the systemd user unit
   `~/.config/systemd/user/wallarium.service`;
-- adds **Wallarium** and **Wallarium tray** to your application menu, the wallpaper type **Wallarium** to KDE Plasma and the
+- adds **Wallarium** to your application menu, the wallpaper type **Wallarium** to KDE Plasma and the
   Wallarium extension to GNOME Shell;
 - records the installation in `~/.local/share/wallarium/install.json`;
 - links `wallarium`, `wallarium-picker` and `wallarium-tray` into `~/.local/bin`;
-- on a Wayland session, starts the service and the tray (`--no-start` skips that;
+- on a Wayland session, starts the service, and the tray icon if your panel can show it (`--no-start` skips that;
   `--niri-autostart` also adds the tray to your niri config).
 
 If a wallpaper you had before cannot start (its folder is gone, or web wallpapers are not available),
@@ -81,7 +81,7 @@ cd wallarium/packaging/aur/wallarium-bin && makepkg -si
 To update, stop the service (`systemctl --user stop wallarium.service`), rebuild the package from the new recipe and start the
 service again (`wallarium-session start`).
 
-The repository package replaces `wallarium-bin` when you add the repository later.
+If you add the package repository later, its package replaces `wallarium-bin`. Remove `wallarium-git` yourself first: `sudo pacman -R wallarium-git`.
 
 Continue with [First run](install.md#first-run).
 
@@ -112,14 +112,18 @@ Only if it has to be in another place:
       Resources/icudtl.dat Resources/resources.pak \
       Resources/chrome_100_percent.pak Resources/chrome_200_percent.pak "$D/"
    cp Resources/locales/*.pak "$D/locales/"
+   strip --strip-unneeded "$D/libcef.so" "$D/libvk_swiftshader.so"   # from binutils
    chmod -R go-w "$D"
    ```
 
-   Use real files, not symbolic links, and keep the folder writable only by you: Wallarium
+   Without `strip` the library is too large, and Wallarium refuses it. Use real files, not symbolic links, and keep the folder writable only by you: Wallarium
    refuses a runtime that someone else could modify.
 3. Add the folder to `~/.local/share/wallarium/install.json` as `"cef_runtime"` (an absolute
    path, for example `"cef_runtime": "/home/you/.local/opt/wallarium/cef158"`) and restart the
    service: `systemctl --user restart wallarium.service`.
+
+   With the packages, first copy the whole file `/usr/share/wallarium/install.json` there: Wallarium reads only one of the two. After an update, compare your
+   copy with the new one.
 
 ## Installing a source build
 
@@ -141,8 +145,8 @@ python3 tools/package.py gui-install --release-dir "$REL"
 ```
 
 Add `--cef-runtime /absolute/path/to/cef158` to `engine-install` to enable web wallpapers (see
-[the browser runtime](#the-browser-runtime-in-a-folder-of-your-own) for the folder layout). For a newer build, run
-`engine-install` again with a new `--release-dir` name; `gui-uninstall` removes the menu
+[the browser runtime](#the-browser-runtime-in-a-folder-of-your-own) for the folder layout). For a newer build, choose
+a new release name and run all three commands with it, in `--release-dir` and in `REL`. `gui-uninstall` removes the menu
 entries, the Plasma wallpaper type and the GNOME extension, except files you changed.
 
 ## Removing by hand
@@ -152,7 +156,7 @@ Stop the service first: `systemctl --user stop wallarium.service`.
 - **Ubuntu, Debian:** `sudo apt purge wallarium wallarium-web wallarium-cef158 wallarium-repository`
 - **Fedora:** `sudo dnf remove wallarium wallarium-web wallarium-cef158 wallarium-repository`. rpm keeps the key;
   `sudo rpmkeys --delete FINGERPRINT` removes it.
-- **Arch:** `sudo pacman -Rn wallarium wallarium-web wallarium-cef158 wallarium-repository`; built from a recipe, the package is called `wallarium-bin` or
+- **Arch:** `sudo pacman -Rn wallarium wallarium-repository`, and `wallarium-web wallarium-cef158` if you have them; built from a recipe, the package is called `wallarium-bin` or
   `wallarium-git`. The line in `/etc/pacman.conf` goes with the package.
 - **Archive:** `./uninstall.sh` from the archive. It removes everything the installer added, and the folders of the Plasma wallpaper type and the
   GNOME extension with your changes in them. `./uninstall.sh --purge` removes settings and chosen wallpapers too.

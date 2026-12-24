@@ -55,7 +55,7 @@ In the overview and on the lock screen GNOME always shows its own background.
 The **Monitors** page says what state it is in:
 
 - **Restarting…** The wallpaper crashed and is starting again by itself. Wait.
-- **Recovery needed.** It crashed five times in a row or ten times in an hour. Choose another wallpaper or press **Recover**.
+- **Recovery needed.** It did not start, or it crashed five times in a row or ten times in an hour. Choose another wallpaper or press **Recover**.
 - **Off.** Press **Turn on**. A monitor you turned off stays off, also after a restart of the computer.
 - **Waiting for monitor.** The wallpaper was chosen for a monitor that is not connected now. Choose one for the monitor you have.
 
@@ -87,18 +87,18 @@ Choose another wallpaper, or press **Turn on** to try the same one. The cause ma
 2. Press **Settings → Library → Rescan**. The Steam folder has to be switched on there.
 3. Clear the search and the filters, and switch off **Hide unsupported**.
 
-Wallpapers from a folder of your own appear after you add the folder in **Settings → Library**. Each needs its own subfolder with a `project.json`.
+Wallpapers from a folder of your own appear after you add it in **Settings → Library**: either the folder with `project.json` or the one above it.
 
 ### A wallpaper is refused
 
-**Not supported** on a card, or **Wallpaper “…” was not applied** after **Apply**, means that the wallpaper needs something Wallarium cannot do.
-Your previous wallpaper stays; choose another one.
+**Not supported** on a card means that the wallpaper needs something Wallarium cannot do: choose another one. **Wallpaper “…” was not applied** after **Apply** can have
+other reasons too. Either way your previous wallpaper stays.
 
 The reason is shown when you point at the card, in the panel on the right, or under **Details** of the message. Compare it with the
 [supported features](features.md).
 
 *“scene wallpapers are unavailable (path-missing)”* is different: a part of Wallarium is missing.
-[Install it](install.md#one-command) again. If you built it yourself, repeat `engine-install`.
+[Install it](install.md#one-command) again. If you built it yourself, [install the build](install-manual.md#installing-a-source-build) again.
 
 ### Wallpaper Engine resources not found
 
@@ -121,6 +121,8 @@ Web wallpapers need a browser that is installed separately. Run the installation
 curl -fsSL https://wallarium.github.io/wallarium/install.sh | sh -s -- --web
 ```
 
+If you keep Wallarium in your home directory, end it with `--home --web`.
+
 Then restart the service: `systemctl --user restart wallarium.service`.
 
 If that does not help, look for one of these words in the message or the [log](#the-log):
@@ -131,7 +133,7 @@ If that does not help, look for one of these words in the message or the [log](#
 | `wrong-version` | The browser is from an earlier Wallarium. Run the command above, or `install.sh` of the archive without `--no-cef` |
 | `path-missing`, `not-found` | A part of Wallarium is missing. Install it again |
 | `untrusted` | Other users can change the browser folder or a folder above it, or its files are links. Put real files there and run `chmod -R go-w` on the folder |
-| names `/bin`, `/lib` or `/sbin` | Your distribution keeps these apart from `/usr`. Web wallpapers cannot run on it |
+| names `/bin`, `/lib`, `/lib64` or `/sbin` | Your distribution keeps these apart from `/usr`. Web wallpapers cannot run on it |
 
 On Ubuntu, web wallpapers installed from the archive need [one more step](install.md#web-wallpapers-on-ubuntu).
 
@@ -179,7 +181,8 @@ such as keys, paths, your city and track names. Read it before you share it, and
 Names differ between distributions. If the [log](#the-log) says `ffmpeg-libraries`, the system has no FFmpeg from 6 to 9: install its `ffmpeg` package.
 Some formats, VP9 among them, are always decoded by the processor.
 
-**The colours are wrong:** on the **Monitors** page, open **Advanced** and turn on **Video color conversion on the CPU (compatibility)**.
+**The colours are wrong:** on the **Monitors** page, open **Advanced** and turn on **Video color conversion on the CPU (compatibility)**. Leave it off for
+HDR videos: they need the graphics card for that.
 
 **The video is refused:** the message names the format. On Fedora, HEVC needs [the full FFmpeg](install.md#what-the-packages-do).
 
@@ -199,7 +202,7 @@ microphone, and keeps nothing. To stop it, turn off **React to sound** for that 
 ### The wallpaper ignores the mouse
 
 Check that **This wallpaper reacts to the mouse** is on (**Monitors** page) and **Wallpapers react to the mouse** too
-(**Settings → Performance**). Videos never react.
+(**Settings → Performance**). Videos never react, and on X11 no wallpaper does.
 
 On GNOME with desktop icons shown, and on Plasma with icons above the wallpaper, the mouse belongs to the desktop, and wallpapers do not get it.
 
@@ -252,7 +255,7 @@ Close the window and open it again from the application menu: that starts the se
 
 - **`wallarium-session: command not found`:** after an installation into the home directory the command is in `~/.local/bin`. Add that folder to `PATH` or run
   `~/.local/bin/wallarium-session start`.
-- **It does not start, and `systemctl --user status wallarium.service` says `start-limit-hit`:** it crashed five times within a minute. Read the
+- **It does not start, and `systemctl --user status wallarium.service` says `start-limit-hit`:** it was started five times within a minute. Read the
   [log](#the-log), then run `systemctl --user reset-failed wallarium.service` and start it again.
 
 <details>

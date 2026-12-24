@@ -33,19 +33,20 @@ curl -fsSL https://wallarium.github.io/wallarium/install.sh | sh
 - **В Arch** выполняется `pacman -Syu`, то есть обновится и остальная система: частичных обновлений Arch не поддерживает.
 - **Нет `curl`,** как в свежих Ubuntu и Debian: `wget -qO- https://wallarium.github.io/wallarium/install.sh | sh`
 - **Чтобы сначала прочитать скрипт,** скачайте его, посмотрите и выполните `sh install.sh`.
-- **Если раньше вы ставили архив,** команда заменит его пакетами и сохранит настройки. С `--home` она вместо этого обновит архив.
+- **Если раньше вы ставили архив,** команда заменит его пакетами и сохранит настройки. Чтобы остаться на архиве, всегда добавляйте `--home`. Вместе с архивом
+  удаляются и ваши правки в расширении GNOME и типе обоев Plasma от Wallarium: сначала скопируйте их.
 
 Параметры пишутся после `sh -s --`, например `curl -fsSL https://wallarium.github.io/wallarium/install.sh | sh -s -- --no-web`:
 
 | Параметр | Значение |
 |---|---|
-| `--web`, `--no-web` | с веб-обоями или без них, вместо вопроса; так же их можно добавить или убрать позже |
-| `--home` | ставить в домашний каталог, даже если есть пакеты |
+| `--web`, `--no-web` | с веб-обоями или без них, вместо вопроса; `--web` добавляет их и позже |
+| `--home` | ставить в домашний каталог; установленные пакеты Wallarium сначала удалите |
 | `--remove` | удалить Wallarium и его репозиторий; настройки и выбранные обои останутся |
 | `--yes` | ничего не спрашивать |
 | `--dry-run` | только показать план |
 
-В скрипте, без терминала, команда ни о чём не спрашивает и берёт значения по умолчанию: ставит и веб-обои.
+В скрипте, без терминала, команда ни о чём не спрашивает: при первой установке ставит и веб-обои, при обновлении оставляет как было.
 
 ## Перед началом
 
@@ -55,7 +56,8 @@ curl -fsSL https://wallarium.github.io/wallarium/install.sh | sh
 
 Wallarium сам находит Steam, в том числе из Flatpak и Snap, и все папки его библиотеки.
 
-Пакеты приносят всё нужное, кроме драйвера видеокарты NVIDIA. Для архива в домашнем каталоге сначала установите:
+Пакеты приносят всё нужное, кроме драйвера видеокарты NVIDIA. Для архива в домашнем каталоге нужны `tar`, `zstd`, Python 3.9 или новее, пользовательский сеанс systemd с cgroup v2 и
+ещё это:
 
 | Дистрибутив | Пакеты |
 |---|---|
@@ -63,7 +65,7 @@ Wallarium сам находит Steam, в том числе из Flatpak и Snap
 | Debian, Ubuntu | `libvulkan1`, `mesa-vulkan-drivers` (или драйвер NVIDIA), `ffmpeg`, `bubblewrap`, `libpulse0`, `bzip2`, `binutils` |
 | Fedora | `vulkan-loader`, `mesa-vulkan-drivers` (или драйвер NVIDIA), `ffmpeg-free` с `openh264` для H.264 или `ffmpeg` из RPM Fusion ещё и для HEVC, `bubblewrap`, `pulseaudio-libs`, `bzip2`, `binutils` |
 
-Звук работает и с PulseAudio, и с PipeWire. `ffmpeg`, `ffprobe` и `bwrap` должны лежать в системном каталоге, например `/usr/bin`, и принадлежать
+Звук работает и с PulseAudio, и с PipeWire. `ffmpeg`, `ffprobe` и `bwrap` должны лежать в `/usr/bin` и принадлежать
 root; копии из домашнего каталога не используются.
 
 ## Первый запуск
@@ -165,10 +167,10 @@ wallarium-tray --wait-for-host 30 &
 
 ```sh
 mkdir -p ~/.config/autostart
-printf '[Desktop Entry]\nType=Application\nName=Wallarium\nExec=%s start\n' \
-  "$(command -v wallarium-session)" >~/.config/autostart/wallarium-login.desktop
-printf '[Desktop Entry]\nType=Application\nName=Wallarium tray\nExec=%s --wait-for-host 30\n' \
-  "$(command -v wallarium-tray)" >~/.config/autostart/wallarium-login-tray.desktop
+printf '[Desktop Entry]\nType=Application\nName=Wallarium\nExec=%s start\nOnlyShowIn=KDE;\n' \
+  "$(command -v wallarium-session)" >~/.config/autostart/wallarium-plasma.desktop
+printf '[Desktop Entry]\nType=Application\nName=Wallarium tray\nExec=%s --wait-for-host 30\nOnlyShowIn=KDE;\n' \
+  "$(command -v wallarium-tray)" >~/.config/autostart/wallarium-tray.desktop
 ```
 
 Если Wallarium стоит в домашнем каталоге, не добавляйте значок из списка приложений в «Параметрах системы»: там запомнится путь одной версии, а
@@ -193,10 +195,10 @@ GNOME 49, 50 или 51 на Wayland. GNOME не даёт программам р
 
    ```sh
    mkdir -p ~/.config/autostart
-   printf '[Desktop Entry]\nType=Application\nName=Wallarium\nExec=%s start\n' \
-     "$(command -v wallarium-session)" >~/.config/autostart/wallarium-login.desktop
-   printf '[Desktop Entry]\nType=Application\nName=Wallarium tray\nExec=%s --wait-for-host 30\n' \
-     "$(command -v wallarium-tray)" >~/.config/autostart/wallarium-login-tray.desktop
+   printf '[Desktop Entry]\nType=Application\nName=Wallarium\nExec=%s start\nOnlyShowIn=GNOME;\n' \
+     "$(command -v wallarium-session)" >~/.config/autostart/wallarium-gnome.desktop
+   printf '[Desktop Entry]\nType=Application\nName=Wallarium tray\nExec=%s --wait-for-host 30\nOnlyShowIn=GNOME;\n' \
+     "$(command -v wallarium-tray)" >~/.config/autostart/wallarium-gnome-tray.desktop
    ```
 
 GNOME показывает значки в трее только с расширением «AppIndicator and KStatusNotifierItem Support». В Ubuntu оно включено сразу.
@@ -210,7 +212,7 @@ GNOME показывает значки в трее только с расшир
 ### Cinnamon, MATE, XFCE
 
 Экспериментально, на X11. Пакеты сами запускают Wallarium при входе. После установки в домашний каталог выполните команды из раздела
-[KDE Plasma](#kde-plasma).
+[KDE Plasma](#kde-plasma), заменив `OnlyShowIn=KDE;` на `OnlyShowIn=X-Cinnamon;XFCE;MATE;`.
 
 ## Веб-обои
 
@@ -220,12 +222,13 @@ GNOME показывает значки в трее только с расшир
 curl -fsSL https://wallarium.github.io/wallarium/install.sh | sh -s -- --web
 ```
 
-Затем перезапустите службу: `systemctl --user restart wallarium.service`. `--no-web` убирает браузер.
+Если Wallarium стоит в домашнем каталоге, закончите её на `--home --web`. Затем перезапустите службу: `systemctl --user restart wallarium.service`. У пакетов
+`--no-web` убирает браузер.
 
 Пакет `cef` вашего дистрибутива — другой версии и не подойдёт. Как взять браузер из другой папки, написано в
 [установке вручную](install-manual.md#браузер-в-своей-папке).
 
-Ещё веб-обоям нужен дистрибутив, где `/bin`, `/lib` и `/sbin` — ссылки внутрь `/usr`. Почти все нынешние так и устроены.
+Ещё веб-обоям нужен дистрибутив, где `/bin`, `/lib`, `/lib64` и `/sbin` — ссылки внутрь `/usr`. Почти все нынешние так и устроены.
 
 ### Веб-обои в Ubuntu
 
@@ -266,7 +269,7 @@ sudo apparmor_parser -r /etc/apparmor.d/wallarium-bwrap
 **Пакеты** приходят с обновлениями системы: `apt upgrade`, `dnf upgrade`, `pacman -Syu` или центр приложений. Служба обоев перезапускается сама,
 поэтому обои на мгновение пропадают. Открытое окно и значок в трее остаются прежней версии, пока вы не войдёте в сеанс снова.
 
-**В домашнем каталоге** выполните [команду](#одна-команда) ещё раз. Предыдущая версия останется рядом с новой.
+**В домашнем каталоге** выполните [команду](#одна-команда) ещё раз, а если для вашей системы есть и пакеты — с `--home`. Предыдущая версия останется рядом с новой.
 
 Ваши настройки, `~/.config/wallarium/config.toml`, сохраняются. Если изменился формат того, что служба помнит для себя, этот файл откладывается
 как `<name>.old-v<N>`. Библиотеку Steam Wallarium никогда не трогает.
@@ -285,7 +288,8 @@ pacman останавливает **всё** обновление, а не то�
 
 ### Переход с 0.1.0
 
-1. Один раз выполните [команду](#одна-команда), как бы вы ни ставили 0.1.0. С этого дня система знает о новых версиях.
+1. Один раз выполните [команду](#одна-команда). Она заменит архив или пакеты 0.1.0; пакет,
+   [собранный по рецепту](install-manual.md#arch-linux-сборка-по-рецепту), иногда нужно сначала удалить. С этого дня система знает о новых версиях.
 2. Выйдите из сеанса и войдите снова. В GNOME так подхватится и новое расширение.
 3. Заново выберите обои и настройки, это нужно один раз. Теперь они лежат в [одном файле](configuration.md#файл-настроек), и обновления его сохраняют.
 4. Если Wallarium у вас уже запускается при входе, ничего не меняйте: прежний путь и прежняя `wallarium-session session` работают. Если нет,

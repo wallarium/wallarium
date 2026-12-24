@@ -17,7 +17,7 @@ request; you only do this once:
 
 You need:
 
-- `git`, a C compiler, Python 3.11 or newer with venv, and [rustup](https://rustup.rs);
+- `git`, C and C++17 compilers, `pkg-config`, Python 3.11 or newer with venv, and [rustup](https://rustup.rs);
 - the development files of PulseAudio, fontconfig and FFmpeg. On Debian and Ubuntu: `libpulse-dev`, `libfontconfig-dev`,
   `libavformat-dev`, `libavcodec-dev`, `libavutil-dev`. On Arch the regular packages have them;
 - for decoding video on an NVIDIA card: FFmpeg 9 and the Vulkan headers (`vulkan-headers` on Arch, `libvulkan-dev` on Debian and Ubuntu).
@@ -42,11 +42,17 @@ target/release/wallarium preview "$W" --assets "$A" \
   --script-worker "$PWD/target/release/wlr-script-worker"
 ```
 
-For a video, add `--video-hwdec "$PWD/target/release/wlr-video-hwdec"`; without it the CPU decodes.
+A video or a web page takes neither of the two workers. For a video in the folder `$V`, decoded on the graphics card:
+
+```sh
+target/release/wallarium preview "$V" --video-hwdec "$PWD/target/release/wlr-video-hwdec"
+```
 
 To use your build every day, see [installing a source build](docs/user/install-manual.md#installing-a-source-build).
 
 ## Checks
+
+The tests need nextest once: `cargo install cargo-nextest --locked`.
 
 ```sh
 cargo fmt --all --check

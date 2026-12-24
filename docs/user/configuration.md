@@ -55,7 +55,7 @@ To change settings from a script, see [the command line](command-line.md#change-
 
 ## All keys
 
-Leave a key out to have its default.
+For each key the section of the connector counts first, then the one of the model, then `any`, then the default. The order of the sections does not matter.
 
 **`[monitor.any]`, `[monitor."model"]`, `[monitor.connector]`**
 
@@ -71,7 +71,7 @@ Leave a key out to have its default.
 A rule is `"play"`, `"pause"` or a lower frame rate such as `"15 fps"`. `fit` and `position` are for scenes and videos; web wallpapers always fill the
 screen.
 
-**`[wallpaper.NAME]`**, where NAME is a Workshop number or a folder name. These are the same on every monitor:
+**`[wallpaper.NAME]`**, where NAME is a Workshop number, a folder name or a path in quotes. These are the same on every monitor:
 
 | Key | Values | Default |
 |---|---|---|
@@ -79,7 +79,7 @@ screen.
 | `muted` | `true`, `false` | `false` |
 | `speaker` | name of the sound device to play on | the system's |
 | `react_to_sound` | `true`, `false` | `true` |
-| `listen_to` | name of the sound device to listen to | what the computer plays |
+| `listen_to` | name of the monitor source of an output, from `pactl list short sources` | what the computer plays |
 | `speed` | `0.25` to `4` for scenes, to `2` for videos; not for web wallpapers | `1` |
 | `mouse` | `true`, `false` | `true` |
 | `timezone` | for web wallpapers, such as `"Europe/Berlin"` | the system's |
@@ -138,7 +138,7 @@ To save battery, set **On battery** to a lower frame rate or a pause.
   at full speed at once.
 - A slower wallpaper shows fewer frames, but its time and sound go on as usual.
 - A video player that keeps the screen on also holds off the pause for being away.
-- **Save power automatically** in the settings switches all these rules off at once.
+- Switch **Save power automatically** off in the settings to be rid of all these rules at once, and of the automatic mute. A pause you set yourself stays.
 
 **What depends on your desktop**
 
@@ -150,24 +150,25 @@ To save battery, set **On battery** to a lower frame rate or a pause.
 
 Wallpapers are silent until you raise their volume. The sound belongs to the wallpaper and is the same on every monitor that shows it.
 
-- **While another program plays sound,** wallpapers are muted; they return three seconds after it stops. To switch that off, set
+- **While another program plays sound,** wallpapers are muted after a second and return three seconds after it stops. The picture goes on moving with the sound. To switch that off, set
   `mute_when_other_apps_play = false` under `[sound]`.
 - **Wallpapers that react to sound** listen to what the computer plays, never to the microphone. Nothing is recorded.
 
 ## Mouse
 
 Some scenes and web wallpapers follow the mouse while it is over a visible part of them. Your windows get their clicks as always, and a wallpaper never
-gets the keyboard. Switch it off for one wallpaper on the **Monitors** page, or for all in **Settings → Performance**.
+gets the keyboard. On X11 wallpapers do not get the mouse. Switch it off for one wallpaper on the **Monitors** page, or for all in **Settings → Performance**.
 
 On GNOME with desktop icons shown, and on KDE Plasma with icons above the wallpaper, the mouse belongs to the desktop, and wallpapers do not
 get it.
 
 ## The same wallpaper on several monitors
 
-Wallarium draws it once and shows it on all of them. That is lighter, and the monitors stay in step. Two things to know:
+If its settings are the same on all of them, Wallarium draws it once. That is lighter, and the monitors stay in step. Scenes that follow the mouse are drawn for each
+monitor. Two things to know:
 
 - If the wallpaper crashes, it disappears from all these monitors until it has started again.
-- A web wallpaper on monitors of the same size shows the mouse of one on the others too.
+- A web wallpaper on monitors of the same size and scale shows the mouse of one on the others too.
 
 If that bothers you, switch off **Draw identical wallpapers once for all monitors** in **Settings → Performance**.
 
@@ -176,15 +177,15 @@ If that bothers you, switch off **Draw identical wallpapers once for all monitor
 After a change Wallarium keeps the previous wallpaper loaded for a while, so that going back to it is almost instant. That helps if each of your
 workspaces has its own.
 
-It keeps the last 8 for 10 minutes. To change the number, use **Settings → Performance → Recent wallpapers kept ready**; the time is
+It keeps the last 8, on all monitors together, for 10 minutes after the last change; `wallarium manager status` lists them under `parked`. To change the number, use **Settings → Performance → Recent wallpapers kept ready**; the time is
 `keep_recent_for` in the file. For one wallpaper per workspace you need one less than you have workspaces.
 
-They take memory, but never more than a quarter of your RAM and 3 GiB of video memory together, and none are added while memory is short. Web
-wallpapers are not kept, nor are videos that the graphics card decodes or that have sound.
+They take memory, but never more than a quarter of your RAM and, by Wallarium's own estimate, 3 GiB of video memory together, and none are added while memory is short. Web
+wallpapers are not kept, nor are wallpapers shared by several monitors, nor most videos.
 
 ## Choosing the graphics card and tools
 
-On a computer with two graphics cards Wallarium takes the integrated one. To choose the other, run `systemctl --user edit wallarium.service`, add
+On a computer with two graphics cards Wallarium prefers the one that needs less power, usually the integrated one. To choose the other, run `systemctl --user edit wallarium.service`, add
 these lines with the device you want, and restart the service with `systemctl --user restart wallarium.service`:
 
 ```ini
@@ -202,9 +203,9 @@ Environment=WLR_RENDER_NODE=/dev/dri/renderD129
 | Path | What is there |
 |---|---|
 | `~/.config/wallarium/config.toml` | your settings |
-| `~/.local/state/wallarium/` | what Wallarium remembers: monitors it has seen, which are off, a copy of the last good settings, sorting and filters of the window |
+| `~/.local/state/wallarium/` | what Wallarium remembers: monitors it has seen and which are off (`outputs.json`), a copy of the last good settings (`last-good.toml`), sorting and filters of the window (`window.json`) |
 | `~/.cache/wallarium/` | previews and prepared scenes. You can delete `scene-cache` at any time; it fills again and takes at most 640 MiB |
 | `$XDG_RUNTIME_DIR/wallarium/` | the state of the running service; gone after you log out |
 | `~/.local/share/wallarium/install.json`, for packages `/usr/share/wallarium/install.json` | where the parts of Wallarium are installed |
 
-If a file here comes from a version with another format, it is moved aside as `<name>.old-v<N>`. That never happens to `config.toml`.
+If a file of the service comes from a version with another format, it is moved aside as `<name>.old-v<N>`. That never happens to `config.toml`.

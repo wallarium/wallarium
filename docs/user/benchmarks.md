@@ -57,7 +57,7 @@ before and after. "n/s": black screen. An increase inside the spread of idle its
   change between two screenshots instead of nearly all; the Knight clock is tiny and at the bottom. Hexagon New is black.
 - **More work:** linux-wallpaperengine redraws the 30 fps video at 60 fps.
 - **Different frames** are counted separately from sent ones: a player may send the same picture again.
-- **CPU of linux-wallpaperengine depends on the compositor:** 24–29 % of a core for scenes under niri, about 2 % under KWin.
+- **CPU of linux-wallpaperengine depends on the compositor:** 24–29 % of a core for scenes on one monitor under niri, 3–4 % on two virtual ones under KWin.
 - **Virtual outputs are not a real second monitor:** nothing is scanned out and the timing differs.
 - **niri load is not fully like for like:** this desktop's niri configuration places Wallarium in the backdrop and the other
   two on the ordinary background layer.
@@ -539,9 +539,9 @@ Measured with build c85e06e. The window has been reworked since (catalog and wal
 - **Start:** from launching the player with a saved wallpaper to a frame with real content, seen from the compositor; first with empty
   caches, then again. Files were already in the disk cache. On two monitors it is the later one. The window begins 8 s after it.
 - **Load:** board power, clocks and GPU load from NVML; CPU from the player's control group; memory as PSS of all its processes. The card
-  changes its clock, so compare power or load × clock, not GPU percent.
+  changes its clock, so GPU percent says little; load × clock does better, but not between the two series.
 - **Different frames:** every composited frame of a separate 10-second window is hashed; the share that differs is applied to the
-  frames sent in the measured window. Energy per frame is whole-board power divided by that.
+  frames sent in the measured window. Energy per frame is whole-board power divided by the different frames of one second.
 - **Pictures:** the video is compared with frames decoded by FFmpeg, black_clock with the same page in Firefox, scenes with their authored
   layout and colour cycle. Hexagon New is random and has no reference. Only DOOM Visualizer was
   compared with the original Wallpaper Engine.

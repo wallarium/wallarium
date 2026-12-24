@@ -33,20 +33,20 @@ it updates Wallarium and keeps your choices.
 - **On Arch** it runs `pacman -Syu`, so the rest of the system is updated too: Arch does not support partial updates.
 - **Without `curl`,** as on a fresh Ubuntu or Debian: `wget -qO- https://wallarium.github.io/wallarium/install.sh | sh`
 - **To read the script first,** download it, look at it and run `sh install.sh`.
-- **If you installed the archive before,** the command replaces it with the packages and keeps your settings. With `--home` it updates the
-  archive instead.
+- **If you installed the archive before,** the command replaces it with the packages and keeps your settings. To stay with the archive, always add
+  `--home`. Your own changes in the GNOME extension or the Plasma wallpaper type of Wallarium are deleted with the archive: copy them first.
 
 Options go after `sh -s --`, for example `curl -fsSL https://wallarium.github.io/wallarium/install.sh | sh -s -- --no-web`:
 
 | Option | Meaning |
 |---|---|
-| `--web`, `--no-web` | with or without web wallpapers, instead of the question; also adds or removes them later |
-| `--home` | install into the home directory, even where there are packages |
+| `--web`, `--no-web` | with or without web wallpapers, instead of the question; `--web` also adds them later |
+| `--home` | install into the home directory; remove installed Wallarium packages first |
 | `--remove` | remove Wallarium and its repository; settings and chosen wallpapers stay |
 | `--yes` | ask nothing |
 | `--dry-run` | only show the plan |
 
-In a script without a terminal it asks nothing and takes the defaults: with web wallpapers.
+In a script without a terminal it asks nothing: a new installation gets web wallpapers, an update keeps what is there.
 
 ## Before you start
 
@@ -56,7 +56,8 @@ In a script without a terminal it asks nothing and takes the defaults: with web 
 
 Wallarium finds Steam by itself, also from Flatpak and Snap, and all its library folders.
 
-The packages bring everything they need except the driver of an NVIDIA card. For the archive in the home directory, install this first:
+The packages bring everything they need except the driver of an NVIDIA card. For the archive in the home directory you need `tar`, `zstd`, Python 3.9 or newer, a systemd user session with cgroup v2, and
+these:
 
 | Distribution | Packages |
 |---|---|
@@ -64,7 +65,7 @@ The packages bring everything they need except the driver of an NVIDIA card. For
 | Debian, Ubuntu | `libvulkan1`, `mesa-vulkan-drivers` (or the NVIDIA driver), `ffmpeg`, `bubblewrap`, `libpulse0`, `bzip2`, `binutils` |
 | Fedora | `vulkan-loader`, `mesa-vulkan-drivers` (or the NVIDIA driver), `ffmpeg-free` with `openh264` for H.264, or `ffmpeg` from RPM Fusion for HEVC too, `bubblewrap`, `pulseaudio-libs`, `bzip2`, `binutils` |
 
-Sound works with PulseAudio and with PipeWire. `ffmpeg`, `ffprobe` and `bwrap` must be in a system directory such as `/usr/bin` and belong to
+Sound works with PulseAudio and with PipeWire. `ffmpeg`, `ffprobe` and `bwrap` must be in `/usr/bin` and belong to
 root; copies in your home directory are not used.
 
 ## First run
@@ -166,10 +167,10 @@ Run this once in a terminal. It adds Wallarium and its tray icon to the autostar
 
 ```sh
 mkdir -p ~/.config/autostart
-printf '[Desktop Entry]\nType=Application\nName=Wallarium\nExec=%s start\n' \
-  "$(command -v wallarium-session)" >~/.config/autostart/wallarium-login.desktop
-printf '[Desktop Entry]\nType=Application\nName=Wallarium tray\nExec=%s --wait-for-host 30\n' \
-  "$(command -v wallarium-tray)" >~/.config/autostart/wallarium-login-tray.desktop
+printf '[Desktop Entry]\nType=Application\nName=Wallarium\nExec=%s start\nOnlyShowIn=KDE;\n' \
+  "$(command -v wallarium-session)" >~/.config/autostart/wallarium-plasma.desktop
+printf '[Desktop Entry]\nType=Application\nName=Wallarium tray\nExec=%s --wait-for-host 30\nOnlyShowIn=KDE;\n' \
+  "$(command -v wallarium-tray)" >~/.config/autostart/wallarium-tray.desktop
 ```
 
 Do not add the tray icon from the application list in System Settings if Wallarium is in your home directory: that remembers the path of one
@@ -195,10 +196,10 @@ GNOME 49, 50 or 51 on Wayland. GNOME lets no program draw behind the windows, so
 
    ```sh
    mkdir -p ~/.config/autostart
-   printf '[Desktop Entry]\nType=Application\nName=Wallarium\nExec=%s start\n' \
-     "$(command -v wallarium-session)" >~/.config/autostart/wallarium-login.desktop
-   printf '[Desktop Entry]\nType=Application\nName=Wallarium tray\nExec=%s --wait-for-host 30\n' \
-     "$(command -v wallarium-tray)" >~/.config/autostart/wallarium-login-tray.desktop
+   printf '[Desktop Entry]\nType=Application\nName=Wallarium\nExec=%s start\nOnlyShowIn=GNOME;\n' \
+     "$(command -v wallarium-session)" >~/.config/autostart/wallarium-gnome.desktop
+   printf '[Desktop Entry]\nType=Application\nName=Wallarium tray\nExec=%s --wait-for-host 30\nOnlyShowIn=GNOME;\n' \
+     "$(command -v wallarium-tray)" >~/.config/autostart/wallarium-gnome-tray.desktop
    ```
 
 GNOME shows tray icons only with the extension “AppIndicator and KStatusNotifierItem Support”. Ubuntu has it switched on from the start.
@@ -212,7 +213,7 @@ Tested: the whole desktop on GNOME 50 with one monitor, in a virtual machine; th
 ### Cinnamon, MATE, XFCE
 
 Experimental, on X11. The packages start Wallarium at login by themselves. After an installation into the home directory, run the commands from
-[KDE Plasma](#kde-plasma).
+[KDE Plasma](#kde-plasma) with `OnlyShowIn=X-Cinnamon;XFCE;MATE;` in place of `OnlyShowIn=KDE;`.
 
 ## Web wallpapers
 
@@ -222,12 +223,13 @@ They need a browser runtime: 120 MB more to download as a package, 340 MB in the
 curl -fsSL https://wallarium.github.io/wallarium/install.sh | sh -s -- --web
 ```
 
-Then restart the service: `systemctl --user restart wallarium.service`. `--no-web` removes it again.
+If you keep Wallarium in your home directory, end it with `--home --web`. Then restart the service: `systemctl --user restart wallarium.service`. With the packages,
+`--no-web` removes the browser again.
 
 The package `cef` of your distribution is a different version and does not work in its place. To use a runtime from another folder, see
 [installing by hand](install-manual.md#the-browser-runtime-in-a-folder-of-your-own).
 
-Web wallpapers also need a distribution where `/bin`, `/lib` and `/sbin` are links into `/usr`. Nearly all current ones are like that.
+Web wallpapers also need a distribution where `/bin`, `/lib`, `/lib64` and `/sbin` are links into `/usr`. Nearly all current ones are like that.
 
 ### Web wallpapers on Ubuntu
 
@@ -269,7 +271,7 @@ profile for everything started through `bwrap`. To undo it, run
 restarts by itself, so the wallpapers disappear for a moment. An open window and the tray icon stay at the old version until you log in
 again.
 
-**In the home directory,** run [the command](#one-command) again. It keeps the previous version next to the new one.
+**In the home directory,** run [the command](#one-command) again, with `--home` if your system has packages too. It keeps the previous version next to the new one.
 
 Your settings, `~/.config/wallarium/config.toml`, are kept. If the format of something the service remembers for itself has changed, that file is
 moved aside as `<name>.old-v<N>`. Your Steam library is never touched.
@@ -288,7 +290,8 @@ the update.
 
 ### Coming from 0.1.0
 
-1. Run [the command](#one-command) once, whatever way you installed 0.1.0. From then on your system knows about new versions.
+1. Run [the command](#one-command) once. It replaces the archive or the packages of 0.1.0; a package you
+   [built from a recipe](install-manual.md#arch-linux-building-from-a-recipe) may have to go first. From then on your system knows about new versions.
 2. Log out and in. On GNOME this also loads the new extension.
 3. Choose your wallpapers and settings again, this one time. They now live in [one file](configuration.md#the-settings-file) that updates keep.
 4. If you already start Wallarium at login, change nothing: the old path and the old `wallarium-session session` still work. If you do not,

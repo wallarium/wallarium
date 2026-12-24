@@ -3,7 +3,7 @@
 English | [Русский](ru/usage.md)
 
 Open **Wallarium** from the application menu or from its tray icon. You need the window only to choose and change wallpapers. Close it, and they keep
-playing.
+playing. Opening it a second time brings the same window to the front.
 
 - [Choose a wallpaper](#choose-a-wallpaper)
 - [Make it yours](#make-it-yours)
@@ -22,12 +22,12 @@ The **Library** page shows your Workshop subscriptions, your own Wallpaper Engin
 1. Click a wallpaper. On the right you see what it is and whether Wallarium can play it.
 2. Click the monitors it is for on the map, or press **All monitors**. You can also choose a monitor that is not connected now: the wallpaper starts when
    you plug it in.
-3. Press **Apply**.
+3. Press **Apply**. It changes only the wallpaper: the frame rate and placement of the monitor stay.
 
 A double click applies at once. If the new wallpaper cannot start, the previous one stays, and the message says why.
 
 **Finding one:** search takes words from the title, tags and the Workshop number. You can filter by type, tag and age rating, and
-**Hide unsupported** leaves only what plays. A subscription that is missing appears after **Settings → Library → Rescan**.
+**Hide unsupported** hides what is known not to play. A subscription that is missing appears after **Settings → Library → Rescan**.
 
 **Marks on a card:** the monitor it is on, **Partly works** or **Not supported**. Point at the mark to see the reason;
 [supported features](features.md) explains it.
@@ -43,7 +43,8 @@ A double click applies at once. If the new wallpaper cannot start, the previous 
 ## Make it yours
 
 Many wallpapers have options of their own: colours, speed, texts, what is shown. They are under **Properties** when you select a wallpaper that is on
-a monitor. The change shows while you drag and is saved when you let go. **Reset to author's values** undoes everything.
+a monitor. The change shows while you drag and is saved when you let go, on every monitor with this wallpaper. Each changed option has its own reset button;
+**Reset to author's values** resets them all, to the preset if you chose one.
 
 **Preset** offers ready-made sets of these options, if you have subscribed to any for this wallpaper.
 
@@ -68,8 +69,8 @@ The **Monitors** page says what each monitor shows and what is wrong if somethin
 - **Placement:** **Fill** crops the edges, **Fit** adds bars, **Stretch** distorts.
 - **This wallpaper reacts to the mouse:** switch it off if the wallpaper takes your clicks on the desktop.
 - **When windows cover the wallpaper:** play on, slow down or pause. The [power rules](configuration.md#power-rules) explain it.
-- **Recover** appears when a wallpaper has crashed several times and Wallarium has given up. It tries again.
-- **Forget** removes a monitor that you do not use any more.
+- **Recover** appears when a wallpaper did not come up and Wallarium has given up. It tries again.
+- **Forget** removes a monitor that is not connected, with its wallpaper.
 
 Most changes take effect when you press **Apply** at the bottom; the sliders for frame rate and speed work at once.
 

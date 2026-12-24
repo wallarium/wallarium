@@ -49,11 +49,11 @@ cd wallarium-NEXT_VERSION-x86_64-linux
   `~/.local/opt/wallarium/releases/`;
 - ставит команду запуска службы `~/.local/bin/wallarium-session` и пользовательский юнит systemd
   `~/.config/systemd/user/wallarium.service`;
-- добавляет в меню приложений **Wallarium** и **Wallarium (значок в трее)**, в KDE Plasma — тип обоев **Wallarium**, в GNOME Shell —
+- добавляет в меню приложений **Wallarium**, в KDE Plasma — тип обоев **Wallarium**, в GNOME Shell —
   расширение Wallarium;
 - записывает сведения об установке в `~/.local/share/wallarium/install.json`;
 - создаёт ссылки на `wallarium`, `wallarium-picker` и `wallarium-tray` в `~/.local/bin`;
-- в сеансе Wayland запускает службу и трей (`--no-start` это пропускает;
+- в сеансе Wayland запускает службу, а если панель умеет его показать, то и значок в трее (`--no-start` это пропускает;
   `--niri-autostart` также добавляет трей в конфигурацию niri).
 
 Если обои, которые стояли раньше, не могут запуститься (их папка удалена или веб-обои недоступны),
@@ -83,7 +83,7 @@ cd wallarium/packaging/aur/wallarium-bin && makepkg -si
 Чтобы обновить, остановите службу (`systemctl --user stop wallarium.service`), пересоберите пакет по новому рецепту и снова запустите её
 (`wallarium-session start`).
 
-Если позже подключить репозиторий, его пакет заменит `wallarium-bin`.
+Если позже подключить репозиторий пакетов, его пакет заменит `wallarium-bin`. А `wallarium-git` сначала удалите сами: `sudo pacman -R wallarium-git`.
 
 Дальше — [Первый запуск](install.md#первый-запуск).
 
@@ -114,14 +114,18 @@ cd wallarium/packaging/aur/wallarium-bin && makepkg -si
       Resources/icudtl.dat Resources/resources.pak \
       Resources/chrome_100_percent.pak Resources/chrome_200_percent.pak "$D/"
    cp Resources/locales/*.pak "$D/locales/"
+   strip --strip-unneeded "$D/libcef.so" "$D/libvk_swiftshader.so"   # из binutils
    chmod -R go-w "$D"
    ```
 
-   Копируйте настоящие файлы, а не символические ссылки, и оставьте каталог доступным для записи
+   Без `strip` библиотека слишком велика, и Wallarium её не возьмёт. Копируйте настоящие файлы, а не символические ссылки, и оставьте каталог доступным для записи
    только вам: Wallarium не берёт браузер, который мог бы изменить кто-то другой.
 3. Добавьте каталог в `~/.local/share/wallarium/install.json` как `"cef_runtime"` (абсолютный
    путь, например `"cef_runtime": "/home/you/.local/opt/wallarium/cef158"`) и перезапустите
    службу: `systemctl --user restart wallarium.service`.
+
+   Если стоят пакеты, сначала скопируйте туда весь файл `/usr/share/wallarium/install.json`: Wallarium читает только один из двух. После обновления сверяйте
+   свою копию с новой.
 
 ## Установка собственной сборки
 
@@ -143,8 +147,8 @@ python3 tools/package.py gui-install --release-dir "$REL"
 ```
 
 Чтобы включить веб-обои, добавьте к `engine-install` `--cef-runtime /absolute/path/to/cef158`
-(как устроен каталог, см. [Браузер в своей папке](#браузер-в-своей-папке)). Для более новой сборки снова
-запустите `engine-install` с новым именем `--release-dir`; `gui-uninstall` убирает пункты меню,
+(как устроен каталог, см. [Браузер в своей папке](#браузер-в-своей-папке)). Для более новой сборки
+выберите новое имя выпуска и выполните с ним все три команды, в `--release-dir` и в `REL`. `gui-uninstall` убирает пункты меню,
 тип обоев Plasma и расширение GNOME, кроме файлов, которые вы изменили.
 
 ## Удаление вручную
@@ -154,7 +158,7 @@ python3 tools/package.py gui-install --release-dir "$REL"
 - **Ubuntu, Debian:** `sudo apt purge wallarium wallarium-web wallarium-cef158 wallarium-repository`
 - **Fedora:** `sudo dnf remove wallarium wallarium-web wallarium-cef158 wallarium-repository`. Ключ остаётся в rpm;
   его убирает `sudo rpmkeys --delete ОТПЕЧАТОК`.
-- **Arch:** `sudo pacman -Rn wallarium wallarium-web wallarium-cef158 wallarium-repository`; пакет, собранный по рецепту, называется `wallarium-bin` или
+- **Arch:** `sudo pacman -Rn wallarium wallarium-repository`, а также `wallarium-web wallarium-cef158`, если они есть; пакет, собранный по рецепту, называется `wallarium-bin` или
   `wallarium-git`. Строка в `/etc/pacman.conf` уходит вместе с пакетом.
 - **Архив:** `./uninstall.sh` из архива. Он удалит всё, что добавил установщик, и целиком папки типа обоев Plasma и расширения GNOME, вместе с
   вашими правками в них. `./uninstall.sh --purge` удалит также настройки и выбранные обои.

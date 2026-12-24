@@ -18,7 +18,7 @@ command, [`wallarium manager watch`](command-line.md#follow-the-wallpaper).
 ## Connecting
 
 The socket is `$XDG_RUNTIME_DIR/wallarium/manager.sock`, a Unix stream socket. The link appears when the service starts
-and goes when it stops; watch the directory to learn of either. Only programs of your own user are served.
+and goes when it stops; watch the directory to learn of either. After a crash an old link can stay: only a connection proves that the service is there. Only programs of your own user are served.
 
 Both sides send one JSON object a line, in UTF-8. A line is shorter than 1 MiB. Start with a hello within 5 seconds:
 
@@ -27,7 +27,7 @@ Both sides send one JSON object a line, in UTF-8. A line is shorter than 1 MiB. 
 ```
 
 ```json
-{"hello":{"core":1,"server":"wallarium/0.2.0","capabilities":["subscribe","pictures","wallpaper-audio"]}}
+{"hello":{"core":1,"server":"wallarium/NEXT_VERSION","capabilities":["subscribe","pictures","wallpaper-audio"]}}
 ```
 
 Check `capabilities` for what you need. A version the service does not speak is refused, and `supported` names the
@@ -40,7 +40,7 @@ oldest and the newest one it does:
 `invalid-request` in place of a hello means that yours was malformed or came too late, or that the service is
 Wallarium 0.1.0 or older, which does not know the core. Try once more before you decide, and then now and then.
 
-Then send **one request**, with an `id` of your choice. Another request needs another connection.
+Then send **one request**, with an `id` of your choice, a whole number from 0 up. Another request needs another connection.
 
 **Keep your side of the connection open.** The service takes a half-closed connection for a closed one. `nc` and `socat`
 close it at the end of their input, which ends a subscription at once; with `socat` use `STDIN,ignoreeof`.
@@ -75,7 +75,7 @@ A monitor that was unplugged keeps its last picture; whether it is connected is 
 | `outputs[].name` | name of the monitor, such as `DP-1` |
 | `outputs[].connected` | whether it is connected |
 | `outputs[].desired` | the wallpaper chosen for it, or absent: `project` and, for a preset, `preset` |
-| `outputs[].stage` | `active`: that wallpaper is on screen; `pending`: a change is on its way; `failed`: it does not come up by itself any more: choose it again, or open Wallarium, which says why; `off`: nothing to show (no wallpaper, stopped or unplugged) |
+| `outputs[].stage` | `active`: that wallpaper is on screen; `pending`: a change or a restart is on its way; `failed`: it does not come up by itself any more: choose it again, or open Wallarium, which says why; `off`: nothing to show (no wallpaper, stopped or unplugged) |
 | `outputs[].paused.manual` | whether it was paused by hand |
 | `wallpapers[].key` | a wallpaper with sound settings: the `project` it belongs to |
 | `wallpapers[].audio` | its sound: `volume` from 0 to 100 and `mute` |
@@ -122,7 +122,7 @@ these two commands are part of the core as well.
 | `kind` | `scene`, `video` or `web`; other values are kinds Wallarium does not show |
 | `preview` | a picture or an animation made by the author, or absent |
 | `tags` | tags the author gave it |
-| `added` | when its folder appeared or last changed, in seconds since 1970 |
+| `added` | when its folder appeared or last changed, in seconds since 1970; 0 if unknown |
 | `usable` | `false`: Wallarium already knows that it cannot show it |
 
 `wallarium-picker --put DIR` with `--output NAME` (repeatable) or `--all-monitors` puts the wallpaper on monitors. It

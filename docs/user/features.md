@@ -18,7 +18,7 @@ English | [Русский](ru/features.md)
 
 ## If a wallpaper is refused
 
-Wallarium checks your library in the background and marks each card:
+Wallarium checks the wallpaper you select at once and the rest of your library in the background, and marks each card:
 
 - **Not supported:** it will not play. Point at the mark to see what is missing. If the reason names a part of a scene, such as
   `particle operator capvelocity`, look for it in the [full list](#the-full-list).

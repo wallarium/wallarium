@@ -24,7 +24,7 @@ wallarium manager start                     # turn them on again
 wallarium manager recover                   # try again where Wallarium has given up
 ```
 
-`status` prints JSON and names the monitors, such as `eDP-1` or `DP-1`. `--output` can be repeated.
+`status` prints JSON and names the monitors, such as `eDP-1` or `DP-1`. The other commands take `--output`, also several times.
 
 If Wallarium is not running, a command says so and names the command that starts it. To address a service other than the one of your
 session, name its state directory with `--state-dir` or its socket in `WLR_CONTROL_SOCKET`.
@@ -38,8 +38,8 @@ wallarium-picker --list                                  # your library as JSON
 wallarium-picker --put /path/to/wallpaper --output DP-1  # or --all-monitors
 ```
 
-`--list` gives each wallpaper's folder for `--put`, its title, tags and preview. `--put` waits until the wallpaper is on screen or has
-failed, and prints the result. The [format of both](control-socket.md#the-library) is described and stays compatible.
+`--list` gives each wallpaper's folder for `--put`, its title, tags and preview; it works without the service. `--put` waits up to 90 seconds for
+the wallpaper and prints how it ended on each monitor. `--all-monitors` means those that are connected. The [format of both](control-socket.md#the-library) is described and stays compatible.
 
 By title, for a key binding. This opens the window:
 
@@ -52,7 +52,7 @@ wallarium-picker --select "Winter Comfy" --apply --all-monitors
 ## Change settings
 
 `wallarium manager change` takes a JSON object and changes only what it names. The keys are those of the
-[settings file](configuration.md#all-keys):
+[settings file](configuration.md#all-keys), except the sections `window` and `library`:
 
 ```sh
 wallarium manager change <<'EOF'
@@ -74,16 +74,17 @@ echo '{"power": {"on_battery": "pause"}}' | wallarium manager change
 
 - `monitors` changes what is shown on the named monitors, and how.
 - `wallpapers` changes a wallpaper wherever it is shown. Its own options are in `properties`; with `outputs` they change only on those
-  monitors.
+  monitors, without it on all, and differences between monitors go away. `outputs` does not go together with `set`.
 - `power`, `sound`, `input` and `performance` are for the whole computer.
 - `null` returns a key to its default. `"wallpaper": "none"` takes the wallpaper off a monitor.
 - `--config FILE` reads the object from a file.
 
 The change is accepted as a whole or not at all. If something does not fit, nothing changes, and the command exits with 1 and says what to
-correct. An accepted change prints the new state; new wallpapers appear a moment later. If this computer does not have a wallpaper you
-named, the previous one stays, and the command says so and exits with 1.
+correct. An accepted change prints the new state and exits with 0, but the new wallpapers are not on screen yet. If one of them then fails, the whole
+change is taken back. To wait for the result, use `wallarium-picker --put`. If this computer does not have a wallpaper you named, the previous one stays, and the
+command says so and exits with 1.
 
-Every change is written to your settings file. If a script changes the wallpaper on each workspace switch, the file changes each time too,
+A change is written to your settings file when all its monitors show it; if the file is read-only, the change is refused. If a script changes the wallpaper on each workspace switch, the file changes each time too,
 and after a restart you get the last wallpaper.
 
 ## Follow the wallpaper
@@ -119,7 +120,8 @@ A=~/.local/share/Steam/steamapps/common/wallpaper_engine/assets      # shared fi
 BIN=/usr/lib/wallarium/bin                                            # helpers of Wallarium
 WORKERS="--shader-worker $BIN/wlr-shader-worker --script-worker $BIN/wlr-script-worker"
 
-wallarium inspect "$P" --assets "$A"            # type, options, what is supported
+wallarium inspect --json "$P" --assets "$A" \
+  --shader-worker $BIN/wlr-shader-worker        # options, what is supported
 wallarium capture "$P" --assets "$A" $WORKERS \
   --output frame.png --time 5 --size 1920x1080  # one frame as a picture
 wallarium preview "$P" --assets "$A" $WORKERS \
@@ -127,19 +129,20 @@ wallarium preview "$P" --assets "$A" $WORKERS \
 ```
 
 After an installation into the home directory the helpers are in `~/.local/opt/wallarium/releases/<release>/bin/`. The lines are for bash and
-sh; in fish and zsh, write out the two options of `WORKERS`.
+sh; in fish and zsh, write out the two options of `WORKERS`. Only scenes take these two; leave them out for videos and web pages.
 
 | Option | Meaning |
 |---|---|
-| `--set NAME=VALUE` | an option of the wallpaper; can be repeated |
-| `--preset DIR` | a preset of it |
-| `--fps 1..240`, `--playback-rate 0.25..4` | frame rate and speed |
+| `--set NAME=VALUE` | an option of the wallpaper; once for each option |
+| `--preset DIR` | a preset of it, as a path from `/` |
+| `--fps 1..240` | frame rate |
+| `--playback-rate 0.25..4` | speed, in `preview` and `background`: up to 4 for scenes without sound, up to 2 for videos, not for web pages |
 | `--fit cover`, `contain` or `stretch` | how the picture fills the screen |
 | `--audio-volume 0..100`, `--mute` | sound; off by default |
 | `--audio-source default-monitor` | let the wallpaper follow what the computer plays |
-| `--pointer on` or `off` | the mouse |
+| `--pointer on` or `off` | the mouse; in `capture` of a scene, `--cursor X,Y` puts it in one place |
 | `--web-helper $BIN/wlr-cef-helper --web-runtime /path/to/cef158` | needed for web wallpapers; their preview lasts at most 20 seconds |
-| `--video-hwdec $BIN/wlr-video-hwdec` | decode video on the graphics card in `preview` and `background` |
+| `--video-hwdec $BIN/wlr-video-hwdec` | for videos: decode on the graphics card in `preview` and `background` |
 
 `wallarium background "$P" --monitor eDP-1 --forever`, with the same options, draws on one monitor without the service until you stop it. It is
 meant for tests.
