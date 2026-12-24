@@ -34,8 +34,8 @@ each monitor if you like. Wallpaper Engine itself never has to run. Wallarium is
 curl -fsSL https://wallarium.github.io/wallarium/install.sh | sh
 ```
 
-It shows its plan and asks before it changes anything. From then on Wallarium updates together with your system.
-On Arch, the installation also updates the rest of the system.
+It shows its plan and asks before it changes anything. On Ubuntu, Debian, Fedora and Arch, Wallarium then updates together with your
+system. On Arch, the installation also updates the rest of the system.
 No `curl`, as on a fresh Ubuntu or Debian? `wget -qO- https://wallarium.github.io/wallarium/install.sh | sh`
 
 **Only on GNOME:** log out and in, then run `gnome-extensions enable wallarium@wallarium.github.io`.
@@ -70,8 +70,6 @@ To read the script first, or to do without it, see the [installation guide](docs
 - **Your whole library in one window,** with search, filters and previews. Close it, and the wallpapers keep playing.
 - **Each monitor its own wallpaper,** or one for all of them.
 - **You can adjust each wallpaper:** colours, speed, sound and whatever else their author lets you change.
-- **Wallpapers pause while you play.** A fullscreen window pauses the wallpaper on its monitor. It also pauses while you are away, and on battery if
-  you say so. [Change the rules](docs/user/configuration.md#power-rules)
 - **A tray icon** to pause the wallpapers or turn them off. **Quit** closes all of Wallarium, and opening it brings everything back.
 - **All settings in one file** that you can read, edit and [take to another computer](docs/user/configuration.md#the-settings-file).
 
@@ -95,6 +93,19 @@ fast, takes little from your computer, and a wallpaper that fails does not cost 
 - **Web wallpapers cannot reach your files.** They run in an isolated browser, without your files and without the internet. Programs that come inside
   wallpapers never run.
 - **It updates with your system,** like everything else you have installed.
+
+### What makes it quick, light and dependable
+
+- **A wallpaper that stands still costs almost nothing.** Wallarium sends a picture to the screen only when something in it has changed. The web clock black_clock, for example, shows 39
+  different pictures a second in Wallarium and in Waywallen; Waywallen sends 50 for that, Wallarium 39.
+- **Games and battery come first.** A fullscreen window pauses the wallpaper on its monitor, and windows that cover it slow it down. It also pauses on the lock screen and while you are
+  away, and on battery if you say so. [The rules, and what your desktop reports](docs/user/configuration.md#power-rules)
+- **Video hardly touches the processor.** If the graphics card can, it decodes the usual formats, H.264, HEVC and AV1, itself, and the pictures stay in its memory. Our 4K video took 2 % of one core.
+- **The second time is faster.** Prepared effects and pictures are kept on disk, at most 640 MiB. An ordinary scene then opens in 0.3 s instead of 0.5 s.
+- **Going back to a recent wallpaper is almost instant.** The last eight wait, paused, for up to ten minutes; that suits a wallpaper for each workspace. They never take more than a quarter
+  of your memory and 3 GiB of video memory. [Which ones are kept](docs/user/configuration.md#recent-wallpapers)
+- **The same wallpaper on several monitors is drawn once,** if its settings are the same. Only scenes that follow the mouse are drawn for each.
+- **A crash stays with one wallpaper.** Different wallpapers run in separate processes, so the others play on, and the one that crashed is started again.
 
 ### Five ordinary wallpapers in three players
 
@@ -157,8 +168,7 @@ Frames a second: the average and, in brackets, the worst second. More is smoothe
 
 ### Where the others are better
 
-Waywallen also takes wallpapers from sources other than Steam. linux-wallpaperengine is a single program without a background service, and it opens black_clock a little
-sooner: in 0.70–0.75 s on 23 December against 0.78–0.81 s for Wallarium on the 24th.
+Waywallen also takes wallpapers from sources other than Steam. linux-wallpaperengine is a single program without a background service.
 
 <sub>One 2560×1440 monitor, niri, RTX 4070 SUPER, limit 60 frames a second, wallpapers opened before; the versions are those of the DOOM table. DOOM: everything on 24 December 2026.
 The five wallpapers: Wallarium on 24 December, the others on the 23rd, on the same computer. [All results and the method](docs/user/benchmarks.md)</sub>
@@ -220,7 +230,7 @@ Questions and ideas go to [discussions](https://github.com/wallarium/wallarium/d
 
 ## Building from source
 
-You need Git, a C compiler, Python 3.11+ with venv, [rustup](https://rustup.rs) and the development files of PulseAudio, fontconfig and FFmpeg.
+You need Git, C and C++ compilers, `pkg-config`, Python 3.11+ with venv, [rustup](https://rustup.rs) and the development files of PulseAudio, fontconfig and FFmpeg.
 
 ```sh
 git clone https://github.com/wallarium/wallarium.git
