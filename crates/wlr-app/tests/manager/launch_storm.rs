@@ -329,6 +329,11 @@ impl World {
         }
         self.just_gone.clear();
         self.passes += 1;
+        if let Err(error) = changes::pass(self.server()) {
+            eprintln!("storm settings: {error:#}");
+        }
+        self.note_launches();
+        self.choices_are_kept();
         self.note_launches();
         self.server().run_accepted_work();
         self.note_launches();
@@ -1065,6 +1070,32 @@ impl World {
         }
         for (pid, event) in lost {
             self.say(pid, &event);
+        }
+    }
+
+    /// What a person chose for a monitor and sees there is what the service wants
+    /// there, and what the settings say or are about to.
+    fn choices_are_kept(&mut self) {
+        for output in OUTPUTS {
+            let server = &self.fixture.server;
+            let Some((_, picture)) = self.picture(output) else {
+                continue;
+            };
+            let settled = server.enabled.contains(output)
+                && self.chosen.get(output) == Some(picture)
+                && !server.rejections.owes(output)
+                && !server.candidates.contains_key(output)
+                && server.recovery_requirement(output).is_none();
+            let Some(wished) = changes::wished(server, output).filter(|_| settled) else {
+                continue;
+            };
+            let wanted = server.desired.get(output).map(|wanted| &wanted.project);
+            if wanted != Some(picture) || wished.as_ref() != Some(picture) {
+                let told = format!(
+                    "{output} shows {picture:?}, the service wants {wanted:?}, the settings {wished:?}"
+                );
+                self.unshown.push(told);
+            }
         }
     }
 

@@ -347,6 +347,35 @@ pub(in crate::manager_runtime) fn follow_with(
     desk
 }
 
+/// One pass of the loop over the settings, with what the thread of the file does
+/// beside it once a change has ended. The file itself is not written: what
+/// waits for that acts all the same.
+pub(in crate::manager_runtime) fn pass(server: &mut Server) -> Result<()> {
+    let Some(desk) = server.settings.clone() else {
+        return Ok(());
+    };
+    if std::mem::take(&mut desk.state().stale) {
+        let turn = desk.turn().expect("nobody else prepares");
+        desk.offer_current(turn, false);
+    }
+    server.poll_settings(&wlr_platform::StopToken::default())
+}
+
+/// The directory of the wallpaper the settings have for `output`, with the
+/// changes that are not in the file yet. `None` while they are being worked out.
+pub(in crate::manager_runtime) fn wished(server: &Server, output: &str) -> Option<Option<PathBuf>> {
+    let desk = server.settings.as_ref()?;
+    let state = desk.state();
+    if state.stale || state.taken || state.offer.is_some() || !state.failed.is_empty() {
+        return None;
+    }
+    let planned = state.resolved.as_ref()?.monitors.get(output);
+    Some(planned.and_then(|planned| match planned {
+        Planned::Show { assignment, .. } => Some(assignment.project.clone()),
+        _ => None,
+    }))
+}
+
 /// Runs `change` as the service does for the client on `stream`: prepared around
 /// the loop, then taken by it. A server without a settings file gets one
 /// ([`follow`]).
@@ -365,12 +394,7 @@ pub(in crate::manager_runtime) fn run_change(
         None => follow(server, &[]),
     };
     let stop = wlr_platform::StopToken::default();
-    // What the thread of the file does once a change has ended.
-    if std::mem::take(&mut desk.state().stale) {
-        let turn = desk.turn().expect("nobody else prepares");
-        desk.offer_current(turn, false);
-    }
-    server.poll_settings(&stop)?;
+    pass(server)?;
     let named = change.monitors.iter();
     desk.know(named.flat_map(|monitors| monitors.outputs.clone()));
     let prepared = desk.prepare(change).map_err(|error| {
