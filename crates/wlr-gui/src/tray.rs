@@ -56,7 +56,7 @@ pub struct Summary {
     /// Monitors whose failed wallpaper starts again by itself ([`restarts_itself`]).
     pub restarts_itself: Vec<String>,
     /// What is wrong with the settings file while an earlier text acts.
-    pub file_trouble: Option<String>,
+    pub file_trouble: Option<FileTrouble>,
 }
 
 /// What a tray menu item does.
@@ -195,8 +195,7 @@ impl Summary {
             failures,
             reconfiguring: names(&|o| o.transition.is_some()),
             restarts_itself: names(&restarts_itself),
-            file_trouble: FileTrouble::of_service(status.config.as_ref())
-                .map(|trouble| trouble.title()),
+            file_trouble: FileTrouble::of_service(status.config.as_ref()),
         }
     }
 
@@ -224,7 +223,7 @@ impl Summary {
             let names = [&self.reconfiguring[..], &self.restarts_itself[..]].concat();
             lines.push(tr!("Restarting: {}", names.join(", ")));
         }
-        lines.extend(self.file_trouble.clone());
+        lines.extend(self.file_trouble.as_ref().map(FileTrouble::title));
         lines.retain(|line| !line.is_empty());
         lines.join("\n")
     }
@@ -271,8 +270,13 @@ impl Summary {
         if !self.restarts_itself.is_empty() {
             menu.push(MenuEntry::Note(Text::RestartDueNote.get()));
         }
-        if self.file_trouble.is_some() {
-            menu.push(MenuEntry::Note(Text::SettingsFileNote.get()));
+        if let Some(trouble) = &self.file_trouble {
+            let note = if trouble.earlier_text_acts() {
+                Text::EarlierSettingsNote
+            } else {
+                Text::EarlierWallpapersNote
+            };
+            menu.push(MenuEntry::Note(note.get()));
         }
         if let Mood::Offline(offline) = self.mood {
             menu.push(MenuEntry::Note(Text::of_offline(offline).get()));
@@ -328,7 +332,8 @@ pub enum Text {
     Failed,
     ReconfiguringNote,
     RestartDueNote,
-    SettingsFileNote,
+    EarlierSettingsNote,
+    EarlierWallpapersNote,
 }
 
 impl Text {
@@ -372,8 +377,11 @@ impl Text {
             Self::RestartDueNote => {
                 tr!("The wallpaper stopped with an error and starts again by itself")
             }
-            Self::SettingsFileNote => {
+            Self::EarlierSettingsNote => {
                 tr!("The settings file is not in use; the earlier settings are")
+            }
+            Self::EarlierWallpapersNote => {
+                tr!("The settings file is not in use; the earlier wallpapers stay")
             }
         }
     }
@@ -763,8 +771,15 @@ mod tests {
             broken.description(),
             "Running: 1 / 1\nThere is a mistake in the settings file: line 2"
         );
-        let note = MenuEntry::Note(Text::SettingsFileNote.get());
+        let note = MenuEntry::Note(Text::EarlierSettingsNote.get());
         assert!(broken.menu().contains(&note));
         assert!(!fine.menu().contains(&note));
+
+        // No earlier text was found: no settings are promised.
+        let config = shown.config.as_mut().expect("it");
+        config.earlier_text.as_mut().expect("it").saved_at = None;
+        let without = Summary::of(&shown).menu();
+        assert!(!without.contains(&note));
+        assert!(without.contains(&MenuEntry::Note(Text::EarlierWallpapersNote.get())));
     }
 }

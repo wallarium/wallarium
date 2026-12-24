@@ -2139,8 +2139,14 @@ msgstr "Действуют прежние настройки."
 msgid "The wallpapers from before the service restarted stay."
 msgstr "Остаются обои, которые стояли до перезапуска службы."
 
-msgid "Until it is corrected, language, appearance and library cannot be changed here."
-msgstr "Пока файл не исправлен, язык, оформление и библиотеку здесь не изменить."
+msgid "Until it is corrected, language, appearance and library cannot be changed in the window."
+msgstr "Пока файл не исправлен, язык, оформление и библиотеку в окне не изменить."
+
+msgid "More mistakes: {}. “wallarium config check” shows them all."
+msgstr "Ещё ошибок: {}. Все покажет «wallarium config check»."
+
+msgid "The settings file is not in use; the earlier wallpapers stay"
+msgstr "Файл настроек не действует, остались прежние обои"
 
 msgid "The settings file is not in use; the earlier settings are"
 msgstr "Файл настроек не действует, остались прежние настройки"

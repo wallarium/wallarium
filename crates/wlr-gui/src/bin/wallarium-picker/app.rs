@@ -90,7 +90,7 @@ const TOAST_VERDICTS_NOT_SAVED: i32 = 41;
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(70);
 /// Maximum wait for a status that includes an accepted machine-wide edit.
 const MANAGER_EDIT_PENDING_LIMIT: Duration = Duration::from_secs(150);
-/// How long the settings file is wrong before the window says so.
+/// How long the settings file is wrong in one way before the window says so.
 const FILE_TROUBLE_DELAY: Duration = Duration::from_secs(1);
 const FORGET_STATUS_RETRY: Duration = Duration::from_secs(5);
 /// Largest preview size decoded for cards and the details panel (physical px).
@@ -699,7 +699,10 @@ pub struct App {
     ledger: Ledger,
     settings_path: Option<PathBuf>,
     settings_trouble: Option<Trouble>,
-    /// Runs while a new trouble of the settings file is not said yet.
+    /// What is said of the settings file.
+    file_trouble_said: Option<FileTrouble>,
+    /// What is said next if it lasts, and the timer of that.
+    file_trouble_next: Option<FileTrouble>,
     file_trouble_timer: Timer,
     /// Writes and watches the settings file.
     keeper: Option<Keeper>,
@@ -894,6 +897,8 @@ impl App {
             thumbs: None,
             hover_player: None,
             selected_player: None,
+            file_trouble_said: None,
+            file_trouble_next: None,
             file_trouble_timer: Timer::default(),
             hover_timer: Timer::default(),
             query_timer: Timer::default(),
@@ -3711,24 +3716,32 @@ impl App {
         }
     }
 
-    /// Says what is wrong with the settings file, or takes it back. A file that does
-    /// not act is spoken of only after [`FILE_TROUBLE_DELAY`]: an editor may leave it
-    /// empty or absent for a moment while it saves.
+    /// Says what is wrong with the settings file, or takes it back. That a file does
+    /// not act is said once it has been so for [`FILE_TROUBLE_DELAY`]: an editor may
+    /// leave the file empty or absent for a moment while it saves, and the service
+    /// and the window do not read it at the same instant.
     fn show_settings_trouble(&mut self) {
         let locked = self.settings_trouble.is_some();
         self.backend(|b| b.set_settings_locked(locked));
         let trouble = self.file_trouble();
-        let new = trouble.as_ref().is_some_and(FileTrouble::file_does_not_act)
-            && self.backend(|b| b.get_file_does_not_act()) == Some(false);
-        if !new {
+        if !trouble.as_ref().is_some_and(FileTrouble::file_does_not_act) {
+            self.say_file_trouble(trouble);
+        } else if trouble == self.file_trouble_said {
             self.file_trouble_timer.stop();
-            self.say_file_trouble(trouble.as_ref());
-        } else if !self.file_trouble_timer.running() {
+            self.file_trouble_next = None;
+        } else if trouble != self.file_trouble_next {
+            self.file_trouble_next = trouble;
             self.file_trouble_timer
                 .start(TimerMode::SingleShot, FILE_TROUBLE_DELAY, || {
-                    with_app(|app| app.say_file_trouble(app.file_trouble().as_ref()));
+                    with_app(|app| app.say_file_trouble(app.file_trouble()));
                 });
         }
+    }
+
+    /// The revision of the status that is shown.
+    #[cfg(test)]
+    pub fn seen_revision(&self) -> Option<u64> {
+        self.status.as_ref().map(|status| status.revision)
     }
 
     fn file_trouble(&self) -> Option<FileTrouble> {
@@ -3741,7 +3754,11 @@ impl App {
         )
     }
 
-    fn say_file_trouble(&self, trouble: Option<&FileTrouble>) {
+    fn say_file_trouble(&mut self, said: Option<FileTrouble>) {
+        self.file_trouble_timer.stop();
+        self.file_trouble_next = None;
+        self.file_trouble_said = said;
+        let trouble = self.file_trouble_said.as_ref();
         let home = self.home.as_deref();
         let title = trouble.map(FileTrouble::title).unwrap_or_default();
         let text = trouble
@@ -3826,7 +3843,10 @@ impl App {
         self.backend(|b| b.set_tags(view::strings(tag_labels)));
         self.refilter();
         self.refresh_details();
-        self.show_settings_trouble();
+        // In the new language at once.
+        if self.file_trouble_said.is_some() {
+            self.say_file_trouble(self.file_trouble());
+        }
         self.load_monitor_settings(false);
     }
 
