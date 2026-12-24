@@ -3104,6 +3104,9 @@ fn serve(directory: &Path, intent: Option<&Path>, settings: Option<&Path>) -> Re
             std::env::var_os(name)
         });
         server.follow_settings(settings::Desk::new(path, copy, home)?)?;
+        if let Err(error) = server.begin_with_settings(&stop) {
+            eprintln!("manager: the settings do not act yet: {error:#}");
+        }
     }
     let hub = std::sync::Arc::new(control::Hub::new(control::initial_snapshot(&server)));
     let front = std::sync::Arc::new(control::Front::new(

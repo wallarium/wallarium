@@ -51,6 +51,10 @@ pub(super) const COPY: &str = "last-good.toml";
 /// Between two looks at a file that another program is writing.
 const BUSY_PAUSE: Duration = Duration::from_millis(50);
 
+/// How long the start waits for the first reading. A disk that is away does not
+/// keep the service from answering.
+const FIRST_READING: Duration = Duration::from_secs(5);
+
 /// How long a change waits for an output that is busy with an earlier process.
 const OUTPUT_WAIT: Duration = Duration::from_secs(5);
 
@@ -67,6 +71,8 @@ pub(super) struct Prepared {
     /// Outputs the changes are about. They are accepted together or not at all;
     /// every other one stands for itself.
     named: BTreeSet<String>,
+    /// Outputs with a wallpaper whose properties are changed.
+    properties: BTreeSet<String>,
     /// Outputs a wallpaper was chosen for, even the same one.
     chosen: BTreeSet<String>,
     without_effect: Vec<WithoutEffect>,
@@ -131,6 +137,8 @@ struct State {
     /// an output is still busy with an earlier process, or the file cannot be
     /// written.
     retries: u8,
+    /// The file was read and resolved for the first time.
+    known: bool,
     /// For the loop.
     offer: Option<Prepared>,
     ended: bool,
@@ -214,6 +222,20 @@ impl State {
 fn changes(pending: &[Pending]) -> Vec<Change> {
     let changes = pending.iter().flat_map(|change| &change.changes);
     changes.cloned().collect()
+}
+
+/// The outputs that show a wallpaper whose properties `changes` are about.
+fn with_properties(changes: &[Change], resolved: &Resolved) -> BTreeSet<String> {
+    let of = |planned: &Planned| {
+        let shown = planned.wallpaper();
+        changes.iter().any(|change| match change {
+            Change::Property { wallpaper, .. } => shown == Some(wallpaper),
+            _ => false,
+        })
+    };
+    let monitors = resolved.monitors.iter();
+    let outputs = monitors.filter(|(_, planned)| of(planned));
+    outputs.map(|(output, _)| output.clone()).collect()
 }
 
 /// `text` with these wallpapers on these monitors.
@@ -568,6 +590,7 @@ impl Desk {
                 .map(|(output, _)| output.clone()),
         );
         Ok(Prepared {
+            properties: with_properties(&changes, &resolved),
             resolved,
             absent,
             named,
@@ -761,6 +784,21 @@ impl Desk {
         }
     }
 
+    fn wait_until_known(&self, deadline: Instant) {
+        let mut state = self.state();
+        while !state.known {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                journal("manager: starting before the settings file is read");
+                return;
+            }
+            (state, _) = self
+                .freed
+                .wait_timeout(state, left)
+                .expect("nobody panics with the settings");
+        }
+    }
+
     /// Puts the names of the file into a `status`, and what of them is not here.
     pub(super) fn name_wallpapers(&self, status: &mut Status) {
         let state = self.state();
@@ -831,6 +869,8 @@ impl Desk {
                     continue;
                 };
                 self.offer_current(turn, saved);
+                self.state().known = true;
+                self.freed.notify_all();
                 saved = false;
                 let text = self.state().settled.clone();
                 if let Some(text) = text {
@@ -928,6 +968,7 @@ impl Desk {
                 resolved,
                 absent,
                 named: BTreeSet::new(),
+                properties: BTreeSet::new(),
                 chosen: BTreeSet::new(),
                 without_effect: Vec::new(),
                 _turn: turn,
@@ -1030,6 +1071,17 @@ impl Server {
         desk.keep(move || waker.wake())?;
         self.settings = Some(desk);
         Ok(())
+    }
+
+    /// Waits for the first reading and wants what it asks for: a command that comes
+    /// right after the start finds the monitors as the file has them.
+    pub(super) fn begin_with_settings(&mut self, stop: &wlr_platform::StopToken) -> Result<()> {
+        // The monitors of the first round of the watch.
+        self.poll_outputs()?;
+        if let Some(desk) = &self.settings {
+            desk.wait_until_known(Instant::now() + FIRST_READING);
+        }
+        self.poll_settings(stop)
     }
 
     /// Takes what the thread of the file has prepared.
@@ -1154,12 +1206,11 @@ impl Server {
         };
         let result = if same {
             conn.finish(self)
-        } else if let Some(values) = live {
+        } else if let Some(changes) = live {
             // The running wallpaper takes them: no transaction to wait for.
             conn.set_change(BTreeSet::new(), prepared.without_effect.clone());
             self.offer_next_revision(conn, stop)?;
-            let outputs: Vec<&str> = plan.shown.iter().map(String::as_str).collect();
-            self.commit_in_place_set(&outputs, &values)?;
+            self.commit_live(changes)?;
             conn.finish(self)
         } else {
             let command = ManagerCommand::Apply {
@@ -1193,6 +1244,7 @@ impl Server {
                 None => prepared.resolved.monitors.remove(output),
             };
         }
+        self.end_previews(&prepared.properties);
         touched.retain(|output| self.rejections.owes(output));
         desk.adopted(prepared, self.revision, touched);
         if !plan.postponed.is_empty() {
@@ -1201,17 +1253,17 @@ impl Server {
         lost_reply
     }
 
-    /// The property values that are all `plan` changes, if the running separate
+    /// The property changes that are all of `plan`, if the running separate
     /// processes take them as they are. A Shared process gets them by its own plan.
     fn live_properties(
         &self,
         resolved: &Resolved,
         plan: &Plan,
-    ) -> Result<Option<BTreeMap<String, wlr_content::PropertyValue>>> {
+    ) -> Result<Option<super::properties::LiveChanges>> {
         if !plan.chosen.is_empty() || plan.shown != plan.started {
             return Ok(None);
         }
-        let mut common = None;
+        let mut changes = BTreeMap::new();
         for output in &plan.shown {
             let (Some(now), Some(Planned::Show { assignment, .. })) =
                 (self.desired.get(output), resolved.monitors.get(output))
@@ -1221,28 +1273,34 @@ impl Server {
             let next = Assignment::from_wire(assignment)?;
             let mut rest = next.clone();
             rest.properties.clone_from(&now.properties);
-            let taken_back = now
-                .properties
-                .keys()
-                .any(|name| !next.properties.contains_key(name));
-            if rest != *now || taken_back || self.desired_group_of(output).is_some() {
+            // A process that is just coming up is prepared with its values.
+            if rest != *now
+                || self.desired_group_of(output).is_some()
+                || self.candidates.contains_key(output)
+            {
                 return Ok(None);
             }
-            let values: BTreeMap<_, _> = next
-                .properties
-                .into_iter()
-                .filter(|(name, value)| now.properties.get(name) != Some(value))
-                .collect();
-            let in_place = matches!(
-                self.plan_properties(output, &values)?,
-                Ok(super::properties::PropertyPlan::InPlace)
-            );
-            if !in_place || common.as_ref().is_some_and(|common| *common != values) {
+            let live = super::group_runtime::transitions::live_property_changes(now, &next)?;
+            let Some(values) = live else {
                 return Ok(None);
-            }
-            common = Some(values);
+            };
+            changes.insert(output.clone(), (next.properties, values));
         }
-        Ok(common)
+        Ok((!changes.is_empty()).then_some(changes))
+    }
+
+    /// What a client has only shown of the properties it now changes gives way to
+    /// what is saved, also where the change leaves the value as it was.
+    fn end_previews(&mut self, outputs: &BTreeSet<String>) {
+        for output in outputs {
+            let group = self.desired_group_of(output);
+            let key = group.map_or_else(|| output.clone(), |group| format!("@shared:{group}"));
+            let mode = wlr_control::protocol::ApplyMode::Preview;
+            let revisions = &mut BTreeMap::new();
+            if let Err(error) = self.restore_previewed(&key, output, |_| true, mode, revisions) {
+                eprintln!("manager output {output}: taking a preview back: {error:#}");
+            }
+        }
     }
 
     /// What `prepared` means for each monitor. Touches nothing.

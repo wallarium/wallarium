@@ -104,6 +104,9 @@ impl SettingsFile {
     /// The bytes of the file. While an editor writes it in place, waits for the
     /// end of that; `waker` ends the wait.
     ///
+    /// An empty text is no text: an editor has just cut the file to write it, or a
+    /// save was cut short. The caller keeps to what it knew.
+    ///
     /// # Errors
     ///
     /// See [`ReadError`].

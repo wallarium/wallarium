@@ -1776,8 +1776,8 @@ fn a_stopped_monitor_stays_stopped_until_a_wallpaper_is_chosen_for_it() {
     let mut fixture = Fixture::new();
     let path = settings_file(&mut fixture);
     let before = fs::read_to_string(&path).unwrap();
+    // At once, as a script at the login does: the first answer already knows the file.
     fixture.serve();
-    wait_for_wallpaper(&fixture, "aurora");
     let stopped = fixture.command("stop", &[]);
     assert!(stopped.status.success(), "{stopped:?}");
     fixture.stop_controller();
