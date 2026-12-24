@@ -83,8 +83,10 @@ pub enum Absent {
     NotFound,
     /// It is a preset, and the wallpaper it changes is not here.
     BaseNotFound(WallpaperName),
-    /// Its `project.json` cannot be read.
-    Unreadable,
+    /// The engine does not run such wallpapers; why not (English).
+    Unsupported(String),
+    /// It is damaged; how (English).
+    Broken(String),
 }
 
 impl Project {

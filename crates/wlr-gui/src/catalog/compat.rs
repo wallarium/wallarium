@@ -160,6 +160,7 @@ mod tests {
                 id: id.to_owned(),
                 root: base.dir.clone(),
             },
+            deeper: Vec::new(),
             kind: base.meta.kind,
         });
         preset

@@ -1,6 +1,9 @@
 //! The wallpapers of this machine, as the settings ask for them
 //! ([`wlr_config::Library`]): where one is, what it is, and which values its
 //! properties take.
+//!
+//! Every question may read the disk, and a folder on a network that is away
+//! holds the answer up: never ask in the manager's loop.
 
 use std::{
     cell::RefCell,
@@ -10,16 +13,12 @@ use std::{
 };
 
 use wlr_config::{Absent, Base, Library, Project, Property, UserPath, UserPaths, WallpaperName};
-use wlr_content::{PropertyKind, PropertySchema, PropertyValue, ResolvedProject};
+use wlr_content::{ContentError, PropertyKind, PropertySchema, PropertyValue, ResolvedProject};
 use wlr_control::protocol::{self as wire, Dependency, ProjectKind, RejectionCode};
 use wlr_host_env::{
     steam::SteamLibraries,
     wallpapers::{Name, Places},
 };
-
-/// Presets of presets followed before the wallpaper is given up, as
-/// [`wlr_content::resolve_project`] does.
-const MAX_PRESETS: usize = 8;
 
 /// The library of one reading of the settings. Each wallpaper is looked at
 /// once, so every question about it gets one answer.
@@ -61,6 +60,14 @@ impl<'a> SettingsLibrary<'a> {
         }
     }
 
+    fn places(&self) -> Places<'_> {
+        Places {
+            steam: self.steam,
+            folders: &self.folders,
+            home: self.home,
+        }
+    }
+
     fn wallpaper(&self, directory: &Path) -> Read {
         if let Some(known) = self.read.borrow().get(directory) {
             return known.clone();
@@ -73,30 +80,27 @@ impl<'a> SettingsLibrary<'a> {
     }
 
     fn look_at(&self, directory: &Path) -> Read {
-        let mut dependencies = BTreeMap::new();
-        let mut base = None;
-        let mut next = directory.to_owned();
-        while let Some(id) =
-            wlr_content::preset_dependency(&next).map_err(|_| Absent::Unreadable)?
-        {
-            if dependencies.len() == MAX_PRESETS {
-                return Err(Absent::Unreadable);
+        let mut missing = None;
+        let resolved = wlr_content::resolve_project_with(directory, |id| {
+            let base = self.places().base(id);
+            if base.is_none() {
+                missing = WallpaperName::parse(id);
             }
-            let name = WallpaperName::parse(&id).ok_or(Absent::Unreadable)?;
-            let root = self
-                .find(&name)
-                .ok_or_else(|| Absent::BaseNotFound(name.clone()))?;
-            if dependencies.insert(id, root.clone()).is_some() {
-                return Err(Absent::Unreadable);
+            base
+        })
+        .map_err(|error| match (missing, error) {
+            (Some(base), _) => Absent::BaseNotFound(base),
+            (None, error @ ContentError::Unsupported { .. }) => {
+                Absent::Unsupported(error.to_string())
             }
-            base = Some(Base {
-                name,
-                directory: root.clone(),
-            });
-            next = root;
-        }
-        let resolved = wlr_content::resolve_project(directory, &dependencies)
-            .map_err(|_| Absent::Unreadable)?;
+            (None, error) => Absent::Broken(error.to_string()),
+        })?;
+        let base = resolved.bases().last().and_then(|(id, _)| {
+            Some(Base {
+                name: WallpaperName::parse(id)?,
+                directory: resolved.base_root().to_owned(),
+            })
+        });
         let kind = resolved.project().kind();
         let speeds = crate::playback_rate::range(kind).ok();
         let project = Project {
@@ -108,9 +112,13 @@ impl<'a> SettingsLibrary<'a> {
             },
             base,
             speeds: speeds.map(|(lowest, highest)| lowest..=highest),
-            dependencies: dependencies
-                .into_iter()
-                .map(|(id, root)| Dependency { id, root })
+            dependencies: resolved
+                .bases()
+                .iter()
+                .map(|(id, root)| Dependency {
+                    id: id.clone(),
+                    root: root.clone(),
+                })
                 .collect(),
             assets: self.assets.clone(),
         };
@@ -123,17 +131,12 @@ impl Library for SettingsLibrary<'_> {
         if let Some(known) = self.found.borrow().get(name) {
             return known.clone();
         }
-        let places = Places {
-            steam: self.steam,
-            folders: &self.folders,
-            home: self.home,
-        };
         let asked = match name {
             WallpaperName::Workshop(number) => Name::Workshop(number.get()),
             WallpaperName::Folder(folder) => Name::Folder(folder.as_str()),
             WallpaperName::Path(path) => Name::Path(path.as_str()),
         };
-        let found = places.find(asked).ok();
+        let found = self.places().find(asked).ok();
         let found = found.and_then(|directory| directory.canonicalize().ok());
         self.found.borrow_mut().insert(name.clone(), found.clone());
         found

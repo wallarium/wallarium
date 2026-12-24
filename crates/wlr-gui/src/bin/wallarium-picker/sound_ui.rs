@@ -52,7 +52,7 @@ impl App {
     /// The base project of the selected wallpaper (a preset's base).
     fn sound_base_dir(&self) -> Option<PathBuf> {
         let entry = self.selected.and_then(|i| self.entries.get(i))?;
-        Some(entry.preset_base().unwrap_or(&entry.dir).to_owned())
+        Some(entry.wallpaper_dir().to_owned())
     }
 
     fn sound_target(&self) -> Option<Target> {

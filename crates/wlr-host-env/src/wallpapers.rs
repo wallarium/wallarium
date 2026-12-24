@@ -83,6 +83,18 @@ impl Places<'_> {
         }
     }
 
+    /// The directory of the wallpaper a preset changes, by the `dependency` of
+    /// its `project.json`: a Workshop number, spelled plainly. The one rule for
+    /// the application and the service; a folder name there would mean another
+    /// wallpaper on another machine.
+    pub fn base(&self, dependency: &str) -> Option<PathBuf> {
+        let number = dependency.parse::<u64>().ok()?;
+        if number.to_string() != dependency {
+            return None;
+        }
+        self.find(Name::Workshop(number)).ok()
+    }
+
     /// Where a project folder called `name` may be. An own folder can be one
     /// project rather than hold several.
     fn folders_called(&self, name: &str) -> impl Iterator<Item = PathBuf> {

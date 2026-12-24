@@ -138,12 +138,26 @@ fn what_cannot_be_shown_is_told_apart() {
     let circle = home.workshop(2, &json!({"preset": {}, "dependency": "3"}));
     home.workshop(3, &json!({"preset": {}, "dependency": "2"}));
     let program = home.workshop(4, &json!({"type": "application", "file": "a.exe"}));
+    // Its directory exists, and still nobody looks there.
+    let outside = home.put("outside", &json!({"type": "video", "file": "a.mp4"}));
+    let path = home.workshop(5, &json!({"preset": {}, "dependency": outside}));
+    let torn = home.workshop(6, &json!({}));
+    fs::write(torn.join("project.json"), "{").expect("write");
     let settings = Settings::default();
     let library = home.library(&settings);
     let absent = |directory: &Path| library.project(directory).expect_err("not shown");
     assert_eq!(absent(&orphan), Absent::BaseNotFound(name("99")));
-    assert_eq!(absent(&circle), Absent::Unreadable);
-    assert_eq!(absent(&program), Absent::Unreadable);
+    let broken = |directory: &Path, reason: &str| match absent(directory) {
+        Absent::Broken(why) => assert!(why.contains(reason), "{why}"),
+        other => panic!("{other:?}"),
+    };
+    broken(&circle, "cycle");
+    broken(&path, "unsafe preset dependency");
+    broken(&torn, "JSON");
+    let Absent::Unsupported(why) = absent(&program) else {
+        panic!("a program is not supported");
+    };
+    assert!(why.contains("external programs"), "{why}");
 }
 
 #[test]
