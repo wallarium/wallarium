@@ -233,6 +233,23 @@ class Push(Temporary):
         self.assertIn("never replaced", done.stderr)
         self.assertEqual((self.calls(), self.published()), ([], site))
 
+    def test_a_release_leaves_the_project_page(self):
+        self.prepare(["a"])
+        self.assertEqual(self.push().returncode, 0)
+        current, page = self.out / "current", ("index.html", "ru/index.html", "page/style.css")
+        for name in (*page, "old/list"):
+            (current / name).parent.mkdir(exist_ok=True)
+            (current / name).write_text(name)
+        self.git("-C", current, "add", "-A")
+        self.git("-C", current, "commit", "-q", "-m", "page")
+        self.git("-C", current, "push", "-q", "origin", "HEAD:gh-pages")
+        self.prepare(["b"], previous=["a"])
+        done = self.push()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("'b'", self.published())
+        self.assertEqual([self.published(name) for name in page], list(page))
+        self.assertEqual(self.published("old/list"), "", "what no release has any more goes away")
+
     def reject_pushes(self, reject):
         hook = self.remote / "hooks/pre-receive"
         hook.parent.mkdir(exist_ok=True)

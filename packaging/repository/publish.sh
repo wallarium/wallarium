@@ -206,8 +206,9 @@ push() {
 		curl -fsIL --retry 3 -o /dev/null "$PACKAGES_URL/$name" || die "$PACKAGES_URL/$name cannot be downloaded"
 	done <"$out/packages.list"
 
-	# 2. The site, in one step.
-	find "$out/current" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+	# 2. The site, in one step. The project page (index.html, ru, page) is published apart from the releases
+	#    and stays as it is.
+	find "$out/current" -mindepth 1 -maxdepth 1 ! -name .git ! -name index.html ! -name ru ! -name page -exec rm -rf {} +
 	cp -R "$out/site/." "$out/current/"
 	git -C "$out/current" add -A
 	if ! git -C "$out/current" diff --cached --quiet; then
