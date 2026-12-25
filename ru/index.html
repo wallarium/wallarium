@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wallarium — живые обои для Linux</title>
+<meta name="description" content="Живые обои для Linux из вашей библиотеки Wallpaper Engine в Steam. Бесплатно, с открытым кодом.">
+<meta name="theme-color" content="#25165c">
+<link rel="canonical" href="https://wallarium.github.io/wallarium/ru/">
+<link rel="alternate" hreflang="en" href="https://wallarium.github.io/wallarium/">
+<link rel="alternate" hreflang="ru" href="https://wallarium.github.io/wallarium/ru/">
+<link rel="alternate" hreflang="x-default" href="https://wallarium.github.io/wallarium/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Wallarium">
+<meta property="og:title" content="Wallarium — живые обои для Linux">
+<meta property="og:description" content="Живые обои для Linux из вашей библиотеки Wallpaper Engine в Steam. Бесплатно, с открытым кодом.">
+<meta property="og:url" content="https://wallarium.github.io/wallarium/ru/">
+<meta property="og:locale" content="ru_RU">
+<meta property="og:image" content="https://wallarium.github.io/wallarium/page/share.ru.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Слово Wallarium стоит в фиолетовом море на закате, внизу лента выбора обоев">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../page/mark.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="../page/icon-180.png">
+<link rel="stylesheet" href="../page/style.css">
+<script src="../page/scenes.js" defer></script>
+<script src="../page/app.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#install">Перейти к установке</a>
+
+<!-- The room: monitors with wallpapers, behind the whole page -->
+<div id="room">
+  <div class="mon" id="mon1"><div class="screen"></div><div class="minibar" aria-hidden="true"><i></i><i></i><i></i></div></div>
+  <div class="mon" id="mon2" hidden><div class="screen"></div><div class="minibar" aria-hidden="true"><i></i><i></i><i></i></div></div>
+  <button class="monpick" id="pick1" type="button" hidden aria-pressed="true"><b>DP-1</b><span></span></button>
+  <button class="monpick" id="pick2" type="button" hidden aria-pressed="false"><b>HDMI-A-1</b><span></span></button>
+</div>
+
+<header id="panel">
+  <nav class="pill" aria-label="Разделы страницы">
+    <a class="logo" href="#desk" aria-label="Wallarium, наверх"><img src="../page/mark.svg" alt="" width="26" height="26"></a>
+    <a class="ws" href="#desk" aria-current="true">Стол</a>
+    <a class="ws" href="#app">Программа</a>
+    <a class="ws" href="#race">Сравнение</a>
+    <a class="ws" href="#install">Установка</a>
+  </nav>
+  <div class="pill mid"><span id="now"></span><button type="button" id="take" hidden>Поставить на стол</button><time class="clock" id="clock"></time></div>
+  <div class="pill right">
+    <span class="battery" id="battery" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8h15v8H3zM18 10.5h2.5v3H18"/><path class="full" d="M5 10h5v4H5z"/></svg>От батареи</span>
+    <button id="play" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="i-pause" d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z"/><path class="i-play" d="M8 4.5v15L20 12z"/></svg><span id="fps" title="Частота кадров обоев на этой странице">Обои</span></button>
+    <a class="lang" href="../" hreflang="en" lang="en" aria-label="English">Eng<span>lish</span></a>
+    <a class="gh" href="https://github.com/wallarium/wallarium">GitHub</a>
+  </div>
+</header>
+
+<main>
+<section id="desk">
+  <h1 id="name">Wallarium</h1>
+  <div class="sun" id="sun" role="slider" tabindex="0" hidden aria-label="Время суток на обоях" aria-valuemin="0" aria-valuemax="100" aria-valuenow="60" aria-valuetext="сумерки"><span>Потяните<br>солнце вниз</span></div>
+  <div class="hello">
+    <p class="lede calm">Живые обои для&nbsp;Linux из&nbsp;вашей библиотеки Wallpaper&nbsp;Engine в&nbsp;Steam</p>
+    <div class="command"><code>curl -fsSL https://wallarium.github.io/<wbr>wallarium/<wbr>install.sh | sh</code><button type="button" class="copy">Скопировать</button></div>
+  </div>
+  <div id="dock" role="group" aria-labelledby="picker-t">
+    <div class="tip">
+      <h2 id="picker-t">Щёлкните по&nbsp;обоям</h2>
+      <p class="where" id="where" hidden></p>
+      <p class="demo">Это демонстрация в&nbsp;браузере, а&nbsp;не&nbsp;сама программа.</p>
+    </div>
+    <div class="cards" id="cards"></div>
+    <div class="more">
+      <button type="button" id="game-open"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M10 9h12a7 7 0 0 1 6.8 8.6l-1 4.2a3.2 3.2 0 0 1-5.5 1.3L20 20.5h-8l-2.3 2.6a3.2 3.2 0 0 1-5.5-1.3l-1-4.200A7 7 0 0 1 10 9z"/><path class="cut" d="M8 14.5h5M10.5 12v5"/><circle class="cutf" cx="20" cy="16" r="1.4"/><circle class="cutf" cx="23.5" cy="13.5" r="1.4"/></svg><span>Развернуть игру</span></button>
+      <button type="button" id="dual" aria-pressed="false"><svg viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="8" width="17" height="12" rx="2.5"/><path class="ln" d="M7 24h7"/><rect x="21.5" y="5" width="8.5" height="15" rx="2.5"/><path class="ln" d="M24 24h4"/></svg><span>Подключить второй монитор</span></button>
+    </div>
+  </div>
+</section>
+
+<section id="app" class="world">
+  <div class="head">
+    <h2 class="calm">Вся библиотека в&nbsp;одном окне</h2>
+    <p class="calm">Выбрали обои, выбрали монитор, нажали «Применить». Окно можно закрыть: обои продолжат работать.</p>
+  </div>
+  <figure class="shot"><img src="../page/picker.ru.webp" width="1600" height="960" loading="lazy" alt="Окно Wallarium: сетка обоев, большое превью и схема двух мониторов"></figure>
+</section>
+
+<section id="features" class="world">
+  <h2 class="calm">Сцены, видео и&nbsp;<span class="nb">веб-обои</span> из&nbsp;Wallpaper&nbsp;Engine</h2>
+  <p class="sub calm">Сам Wallpaper Engine запускать не&nbsp;нужно.</p>
+  <dl class="calm">
+    <div><dt>У&nbsp;каждого монитора свои обои</dt><dd>Или одни на&nbsp;всех.</dd></div>
+    <div><dt>Под игрой обои встают на&nbsp;паузу</dt><dd>Под любым полноэкранным окном. От&nbsp;батареи&nbsp;— тоже, если вы это включите. <button type="button" class="btn" id="unplug" aria-pressed="false">Отключить зарядку</button></dd></div>
+    <div><dt>Экран не&nbsp;опустеет</dt><dd>Если новые обои не&nbsp;запустились, остаются прежние, а&nbsp;окно показывает причину.</dd></div>
+  </dl>
+  <p class="aside calm">У&nbsp;веб-обоев нет доступа к&nbsp;интернету и&nbsp;вашим файлам. Часть сцен пока не&nbsp;поддерживается: они помечены в&nbsp;окне. <a href="https://github.com/wallarium/wallarium/blob/main/docs/user/ru/features.md">Что&nbsp;поддерживается</a></p>
+</section>
+
+<section id="race" class="world">
+  <div class="racehead"><h2 class="calm">Кто быстрее покажет обои</h2><button type="button" class="btn" id="again">Запустить ещё раз</button></div>
+  <div class="lanes" id="lanes">
+    <div class="lane"><div class="tv"><span class="count"><span data-row="Animated Forest Snow, видео 4K" data-column="Wallarium">0,6</span> с</span></div><b class="calm">Wallarium</b></div>
+    <div class="lane"><div class="tv"><span class="count"><span data-row="Animated Forest Snow, видео 4K" data-column="linux-wallpaperengine">0,8</span> с</span></div><b class="calm">linux-wallpaperengine</b></div>
+    <div class="lane"><div class="tv"><span class="count"><span data-row="Animated Forest Snow, видео 4K" data-column="Waywallen">2,6</span> с</span></div><b class="calm">Waywallen</b></div>
+  </div>
+  <p class="aside calm">Время из&nbsp;замеров: видео 4K Animated Forest Snow, настольный компьютер. На&nbsp;экранах здесь обои с&nbsp;вашего стола, просто для примера.</p>
+</section>
+
+<section id="light" class="world">
+  <h2 class="calm">Запускается быстрее и&nbsp;меньше нагружает компьютер,</h2>
+  <div class="seg" role="group" aria-label="С кем сравнить"><button type="button" data-vs="w" aria-pressed="true">чем Waywallen</button><button type="button" data-vs="l" aria-pressed="false">чем linux-wallpaperengine</button></div>
+  <dl id="nums" class="calm" aria-live="polite">
+    <div><dt>меньше ждать запуска</dt><dd><small>на </small><span data-vs="w"><span data-row="Время запуска" data-column="против Waywallen">76–89&nbsp;%</span></span><span data-vs="l" hidden><span data-row="Время запуска" data-column="против linux-wallpaperengine">16–40&nbsp;%</span><sup>1</sup></span></dd></div>
+    <div><dt>меньше нагрузка на&nbsp;процессор</dt><dd><small>на </small><span data-vs="w"><span data-row="Нагрузка на процессор" data-column="против Waywallen">42–82&nbsp;%</span></span><span data-vs="l" hidden><span data-row="Нагрузка на процессор" data-column="против linux-wallpaperengine">81–92&nbsp;%</span><sup>1</sup></span></dd></div>
+    <div><dt>меньше занято памяти</dt><dd><small>на </small><span data-vs="w"><span data-row="Потребление памяти" data-column="против Waywallen">20–50&nbsp;%</span></span><span data-vs="l" hidden><span data-row="Потребление памяти" data-column="против linux-wallpaperengine">35–46&nbsp;%</span><sup>1</sup></span></dd></div>
+    <div><dt>меньше мощность видеокарты сверх простоя</dt><dd><small>на </small><span data-vs="w"><span data-row="Мощность видеокарты сверх простоя" data-column="против Waywallen">20–39&nbsp;%</span></span><span data-vs="l" hidden><span data-row="Мощность видеокарты сверх простоя" data-column="против linux-wallpaperengine">36–60&nbsp;%</span><sup>1</sup></span></dd></div>
+  </dl>
+  <p class="aside calm">Сцены и&nbsp;видео 4K, настольный компьютер. <a href="https://github.com/wallarium/wallarium/blob/main/docs/user/ru/benchmarks.md">Все&nbsp;замеры и&nbsp;методика</a><br>¹&nbsp;Две сцены linux-wallpaperengine рисует с&nbsp;ошибками, поэтому его числа занижены.</p>
+</section>
+
+<section id="colors" class="world">
+  <div class="head">
+    <h2 class="calm">Цвета стола идут за&nbsp;обоями</h2>
+    <p class="calm">На&nbsp;этой странице панель и&nbsp;кнопки перекрашиваются сами. На&nbsp;вашем компьютере это делает отдельный <a href="https://github.com/wallarium/wallarium-dms">плагин для Dux Modular Shell</a>.</p>
+  </div>
+  <figure class="shot"><video controls muted playsinline loop preload="none" width="1440" height="810" poster="../page/desktop.webp" aria-label="Запись рабочего стола с Wallarium: из меню в трее открывается библиотека, по щелчку домик в снегу сменяется фиолетовым морем, потом туманным лесом. Без звука.">
+        <source src="../page/desktop.webm" type='video/webm; codecs="av01.0.08M.08"'><source src="../page/desktop.mp4" type="video/mp4">
+      </video></figure>
+  <p class="aside calm">Запись настоящей программы. Обои из&nbsp;Мастерской Steam: <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=2282120494">Winter Comfy</a>, <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=1616639255">Purple Ocean</a>, <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=2142532648">Foggy Forest</a>.</p>
+</section>
+
+<section id="install" class="world">
+  <h2 class="calm">Поставить себе</h2>
+  <div class="command big"><code>curl -fsSL https://wallarium.github.io/<wbr>wallarium/<wbr>install.sh | sh</code><button type="button" class="copy">Скопировать</button></div>
+  <p class="under-cmd calm">Без sudo. Скрипт покажет, что собирается сделать, и&nbsp;спросит подтверждение. <a href="https://github.com/wallarium/wallarium/blob/main/docs/user/ru/install.md">Руководство по&nbsp;установке</a></p>
+  <div class="needs">
+    <div class="calm"><h3>niri, GNOME, KDE&nbsp;Plasma, Hyprland, Sway</h3>
+    <p>GNOME 49–51 и&nbsp;Plasma&nbsp;6. Ubuntu&nbsp;24.04, Debian&nbsp;13, Fedora&nbsp;44, Arch и&nbsp;новее, <span class="nb">x86-64</span>. В&nbsp;Ubuntu&nbsp;24.04 и&nbsp;Debian&nbsp;13 версия GNOME слишком старая.</p></div>
+    <div class="calm"><h3>Wallpaper Engine в&nbsp;библиотеке Steam и&nbsp;видеокарта с&nbsp;Vulkan</h3>
+    <p>Проверено на&nbsp;NVIDIA и&nbsp;Intel Arc, на&nbsp;AMD пока не&nbsp;проверяли.</p></div>
+  </div>
+  <footer class="calm">
+    <p>Wallarium бесплатный, с&nbsp;открытым кодом под <a href="https://github.com/wallarium/wallarium/blob/main/LICENSE">GNU GPL версии 3 или новее</a>. <a href="https://github.com/wallarium/wallarium/blob/main/docs/user/ru/troubleshooting.md">Решение проблем</a>, <a href="https://github.com/wallarium/wallarium/discussions">обсуждения</a>.</p>
+    <p>Независимый проект, не&nbsp;связан с&nbsp;Valve и&nbsp;разработчиками Wallpaper Engine и&nbsp;не&nbsp;одобрен ими. «Steam» и&nbsp;«Wallpaper Engine»&nbsp;— товарные знаки их владельцев. Обои принадлежат их авторам.</p>
+  </footer>
+</section>
+</main>
+
+<div id="game" role="dialog" aria-modal="true" aria-label="Игра на весь экран" hidden>
+  <canvas></canvas>
+  <div class="ghud"><p><b id="score">0</b> <span>уворачивайтесь от камней мышью или стрелками</span></p><button type="button" class="btn" id="game-close">Свернуть игру</button></div>
+  <div class="under"><canvas width="480" height="300"></canvas><div><b>Обои под игрой на паузе</b><p>Они не рисуются, пока игра во весь экран. Свернёте — продолжат с того же места.</p></div></div>
+</div>
+<script type="application/json" id="words">
+{
+  "sea": "Море", "dunes": "Дюны", "winter": "Сияние", "rain": "Дождь", "deep": "Медузы", "woods": "Светлячки", "scene3d": "3D-сцена",
+  "day": "день", "sunset": "закат", "dusk": "сумерки", "night": "ночь",
+  "now": "Обои: {title}", "yours": "Ваши обои: {title}", "tap": "Нажмите на обои",
+  "pause": "Поставить обои на паузу", "resume": "Обои на паузе. Продолжить", "paused": "На паузе", "still": "Без анимации",
+  "failed": "Обои не запустились: сцены с 3D-моделями пока не поддерживаются. На экране остались прежние — «{title}».",
+  "connect": "Подключить второй монитор", "disconnect": "Отключить второй монитор",
+  "monitor": "Монитор {name}, сейчас {title}. Выбрать для него обои",
+  "where": "Меняются на {name}.", "other": "Другой монитор&nbsp;— щёлкните по нему.", "both": "Одни на&nbsp;оба",
+  "unplug": "Отключить зарядку", "plug": "Подключить зарядку",
+  "unplugged": "Зарядка отключена: обои на паузе.", "plugged": "Зарядка подключена: обои продолжили с того же места.",
+  "pluggedPaused": "Зарядка подключена. Обои на паузе, потому что вы их остановили.",
+  "touchGame": "уворачивайтесь от камней, ведите пальцем",
+  "windowed": "На DP-1 игра, обои там на паузе. На втором мониторе обои работают дальше.",
+  "copy": "Скопировать", "copied": "Скопировано", "selected": "Выделено"
+}
+</script>
+<div id="toast" role="status" aria-live="polite"></div>
+<noscript><style>.copy,#dock,#again,.seg,#unplug,.right button,.sun{display:none!important}</style></noscript>
+</body>
+</html>
