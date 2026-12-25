@@ -118,8 +118,16 @@ Linux programs for Wallpaper Engine wallpapers, [Waywallen](https://github.com/w
 
 ![The same five wallpapers in Wallarium, Waywallen and linux-wallpaperengine](docs/images/comparison.jpg)
 
-**On a desktop computer** with an RTX 4070 SUPER, the graphics card uses less power with Wallarium than with either of the others in the scenes and the video: 20–39% less than with Waywallen,
-36–60% less than with linux-wallpaperengine. With black_clock it is level with Waywallen. Wallarium starts 2–9 times faster than Waywallen and takes 14–50% less memory.
+**With scenes and video, Wallarium starts faster, loads the CPU less, takes less memory and draws fewer watts than both other players:**
+
+| Scenes and 4K video, desktop computer | against Waywallen | against linux-wallpaperengine |
+|---|---:|---:|
+| Start time | **76–89% less** | **16–40% less** |
+| CPU load | **42–82% less** | **81–92% less** |
+| Memory use | **20–50% less** | **35–46% less** |
+| Graphics card power over idle | **20–39% less** | **36–60% less** |
+
+**Web pages** on the desktop computer are nearly level with Waywallen in power and FPS, start 2–4 times faster and take 14% less memory.
 
 **On a laptop** with built-in Intel graphics, Wallarium takes 46–88% less power than linux-wallpaperengine and is level with Waywallen; for the laptop this is the processor together with its graphics, without the
 screen. Scenes need about half the graphics memory of either, and scenes and the video open in 0.1–0.2 s, in Waywallen in 2.2–2.3 s.
