@@ -795,7 +795,13 @@ fn the_wait_for_an_empty_group_ends_with_it_or_at_the_deadline() {
     assert!(!group.wait_empty(Instant::now() + limit).expect("waited"));
     let emptied = std::thread::spawn(move || {
         std::thread::sleep(limit);
-        events(&path, "populated 0\nfrozen 0\n");
+        // In place, as the kernel changes it: a rewrite would show the reader an empty file.
+        let events = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path.join("cgroup.events"))
+            .expect("events");
+        std::os::unix::fs::FileExt::write_all_at(&events, b"0", "populated ".len() as u64)
+            .expect("changed");
     });
     let long = Instant::now() + std::time::Duration::from_secs(30);
     assert!(group.wait_empty(long).expect("waited"));
