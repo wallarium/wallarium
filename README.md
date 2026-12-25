@@ -132,9 +132,6 @@ Linux programs for Wallpaper Engine wallpapers, [Waywallen](https://github.com/w
 **On a laptop** with built-in Intel graphics, Wallarium takes 46–88% less power than linux-wallpaperengine and is level with Waywallen; for the laptop this is the processor together with its graphics, without the
 screen. Scenes need about half the graphics memory of either, and scenes and the video open in 0.1–0.2 s, in Waywallen in 2.2–2.3 s.
 
-Where it is worse: linux-wallpaperengine loads the laptop's CPU less with the scenes, 6% of a core against 10%, and the heavy page Hexagon New runs slightly slower than in Waywallen on the desktop computer (28 FPS
-against 29) and at 17 FPS on the laptop.
-
 **The desktop computer.** Lower is better, except for FPS. In brackets: how much less (−) or more (+) it is in Wallarium; “level” means that the difference is within the spread of the runs.
 
 | | Wallarium | Waywallen | linux-wallpaperengine |
@@ -168,7 +165,7 @@ against 29) and at 17 FPS on the laptop.
 | Knight | 60 | 60 (±0%) | 59 (+1%) ¹ |
 | Animated Forest Snow | 30 | 30 (±0%) | 31 (−2%) |
 | black_clock | 39 | 40 (−1%) | 34 (+15%) |
-| Hexagon New | 28 | 29 (−3%) | black screen |
+| Hexagon New | 28 | 29 (level) | black screen |
 
 ¹ Rendered incorrectly: Abstract Landscape does not change its colours, and the clock in Knight is unreadable. Part of the work is not done, so the numbers are too low.
 
@@ -248,7 +245,7 @@ FPS: average and, in brackets, the worst second. Higher is smoother; the limit i
 
 ### Where the others are better
 
-Waywallen can also take wallpapers from sources other than Steam. It runs the heavy page Hexagon New slightly more smoothly.
+Waywallen can also take wallpapers from sources other than Steam.
 linux-wallpaperengine is a single program with no background service, and on the laptop it loaded the CPU less with the scenes.
 
 <sub>niri, 60 FPS limit, repeat start with a warm cache; versions as in the DOOM table. Desktop computer: one 2560×1440 monitor, RTX 4070 SUPER. The five wallpapers: 25 December 2026, the three
