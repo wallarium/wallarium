@@ -243,11 +243,6 @@ FPS: average and, in brackets, the worst second. Higher is smoother; the limit i
 
 ² The Wallpaper Engine update of 24 December 2026 shipped a new particle shader that this version does not support. With the earlier shader the fire is drawn, but it does not react to the music.
 
-### Where the others are better
-
-Waywallen can also take wallpapers from sources other than Steam.
-linux-wallpaperengine is a single program with no background service, and on the laptop it loaded the CPU less with the scenes.
-
 <sub>niri, 60 FPS limit, repeat start with a warm cache; versions as in the DOOM table. Desktop computer: one 2560×1440 monitor, RTX 4070 SUPER. The five wallpapers: 25 December 2026, the three
 programs in turn; the median of 2–8 runs. DOOM: 24 December. [All results and the method](docs/user/benchmarks.md)</sub>
 
