@@ -86,7 +86,7 @@ To read the script first, or to install Wallarium without it, see the [installat
 Wallarium is for people who want live wallpapers on Linux without a long setup. It installs with one command, a wallpaper is applied in one click, and after that it just works. It starts
 quickly and puts little load on the system, and if a new wallpaper fails to start, the previous one stays on screen.
 
-- **Fast and light.** An ordinary scene is on screen in ~300 ms and uses 3–4 % of one CPU core.
+- **Fast and light.** An ordinary scene is on screen in ~300 ms and uses 3–4 % of one CPU core (on a desktop computer; 10 % on a laptop).
 - **Everything in one app.** Scenes, videos and web wallpapers share one window and one tray icon. One line in the autostart, and your wallpapers start at
   every login.
 - **If a wallpaper fails to start, the previous one stays,** and the window shows the reason. Wallpapers will not keep you from logging in either: if the desktop crashes twice within a
@@ -97,11 +97,11 @@ quickly and puts little load on the system, and if a new wallpaper fails to star
 
 ### Why it is fast, light and reliable
 
-- **A static wallpaper puts almost no load on the system.** Wallarium sends a frame to the screen only when the picture has changed. The web clock black_clock, for example, produces 39
+- **A static wallpaper puts almost no load on the system.** Wallarium sends a frame to the screen only when the picture has changed. The web clock black_clock, for example, produces 39–40
   different frames a second in both Wallarium and Waywallen; Waywallen sends 50 frames for that, Wallarium 39.
 - **Pause under games, and battery saving.** Under a fullscreen window the wallpaper on that monitor is paused, and under windows that cover it the FPS is lowered. It is also paused on the lock screen and when you are
   idle, and on battery if you turn that on. [The rules and support on each desktop](docs/user/configuration.md#power-rules)
-- **Video puts almost no load on the CPU.** H.264, HEVC and AV1 are decoded on the GPU when it supports them, and the frames stay in video memory. Our 4K test video used 2 % of one core.
+- **Video puts almost no load on the CPU.** H.264, HEVC and AV1 are decoded on the GPU when it supports them, and the frames stay in video memory. Our 4K test video used 2 % of one core on a desktop computer and 8 % on a laptop.
 - **A repeat start is faster.** Compiled shaders and textures are cached on disk; the cache is at most 640 MiB. From the cache an ordinary scene opens in ~300 ms instead of ~500.
 - **Fast switching to recent wallpapers.** The last eight wallpapers stay loaded and paused for up to ten minutes, which is handy if each workspace has its own. Together they take at most a quarter
   of your RAM. [Which wallpapers stay loaded](docs/user/configuration.md#recent-wallpapers)
@@ -118,30 +118,99 @@ Linux programs for Wallpaper Engine wallpapers, [Waywallen](https://github.com/w
 
 ![The same five wallpapers in Wallarium, Waywallen and linux-wallpaperengine](docs/images/comparison.jpg)
 
-Lower is better in every row. In brackets: how much less (−) or more (+) Wallarium takes.
+**On a desktop computer** with an RTX 4070 SUPER, the graphics card uses less power with Wallarium than with either of the others in the scenes and the video: 20–39% less than with Waywallen,
+36–60% less than with linux-wallpaperengine. With black_clock it is level with Waywallen. Wallarium starts 2–9 times faster than Waywallen and takes 14–50% less memory.
+
+**On a laptop** with built-in Intel graphics, Wallarium takes 46–88% less power than linux-wallpaperengine and is level with Waywallen; for the laptop this is the processor together with its graphics, without the
+screen. Scenes need about half the graphics memory of either, and scenes and the video open in 0.1–0.2 s, in Waywallen in 2.2–2.3 s.
+
+Where it is worse: linux-wallpaperengine loads the laptop's CPU less with the scenes, 6% of a core against 10%, and the heavy page Hexagon New runs slightly slower than in Waywallen on the desktop computer (28 FPS
+against 29) and at 17 FPS on the laptop.
+
+**The desktop computer.** Lower is better, except for FPS. In brackets: how much less (−) or more (+) it is in Wallarium; “level” means that the difference is within the spread of the runs.
 
 | | Wallarium | Waywallen | linux-wallpaperengine |
 |---|---:|---:|---:|
 | **Start time, s** | | | |
-| Abstract Landscape, scene | **0.3** | 2.7 (−89%) | 0.5 (−41%) ¹ |
-| Knight, scene | **0.3** | 2.7 (−89%) | 0.5 (−34%) ¹ |
-| Animated Forest Snow, 4K video | **0.7** | 2.6 (−75%) | 0.8 (−15%) |
-| black_clock, web page | 0.8 | 3.1 (−75%) | **0.7** (+10%) |
-| Hexagon New, web page | **2.1** | 4.6 (−55%) | black screen |
+| Abstract Landscape, scene | **0.3** | 2.7 (−89%) | 0.5 (−40%) ¹ |
+| Knight, scene | **0.3** | 2.7 (−89%) | 0.5 (−36%) ¹ |
+| Animated Forest Snow, 4K video | **0.6** | 2.6 (−76%) | 0.8 (−16%) |
+| black_clock, web page | 0.8 | 3.2 (−75%) | **0.7** (+8%) |
+| Hexagon New, web page | **2.3** | 4.6 (−49%) | black screen |
 | **CPU load, % of one core** | | | |
-| Abstract Landscape | **4** | 17 (−78%) | 29 (−87%) ¹ |
-| Knight | **3** | 18 (−84%) | 24 (−88%) ¹ |
-| Animated Forest Snow | **2** | 3 (−28%) | 23 (−91%) |
-| black_clock | **19** | 22 (−13%) | 50 (−62%) |
-| Hexagon New | 123 | 124 (±0%) | black screen |
+| Abstract Landscape | **4** | 18 (−78%) | 21 (−81%) ¹ |
+| Knight | **3** | 18 (−82%) | 24 (−87%) ¹ |
+| Animated Forest Snow | **2** | 4 (−42%) | 30 (−92%) |
+| black_clock | **19** | 23 (−15%) | 53 (−64%) |
+| Hexagon New | 123 | 122 (+1%) | black screen |
 | **Memory use, MiB** | | | |
-| Abstract Landscape | **142** | 275 (−48%) | 233 (−39%) ¹ |
-| Knight | **146** | 294 (−50%) | 228 (−36%) ¹ |
-| Animated Forest Snow | **235** | 309 (−24%) | 431 (−45%) |
-| black_clock | **594** | 703 (−16%) | 736 (−19%) |
-| Hexagon New | **593** | 691 (−14%) | black screen |
+| Abstract Landscape | **140** | 271 (−48%) | 228 (−39%) ¹ |
+| Knight | **144** | 287 (−50%) | 221 (−35%) ¹ |
+| Animated Forest Snow | **229** | 288 (−20%) | 422 (−46%) |
+| black_clock | **587** | 685 (−14%) | 726 (−19%) |
+| Hexagon New | **585** | 678 (−14%) | black screen |
+| **Graphics card power over idle, W** | | | |
+| Abstract Landscape | **8.4** | 10.5 (−20%) | 15.4 (−46%) ¹ |
+| Knight | **5.3** | 8.6 (−39%) | 8.2 (−36%) ¹ |
+| Animated Forest Snow | **4.8** | 7.9 (−39%) | 12.0 (−60%) |
+| black_clock | 13.4 | 13.2 (level) | 15.8 (−15%) |
+| Hexagon New | 47.0 | 50.1 (level) | black screen |
+| **FPS: different frames, higher is better** | | | |
+| Abstract Landscape | 60 | 60 (±0%) | 59 (+1%) ¹ |
+| Knight | 60 | 60 (±0%) | 59 (+1%) ¹ |
+| Animated Forest Snow | 30 | 30 (±0%) | 31 (−2%) |
+| black_clock | 39 | 40 (−1%) | 34 (+15%) |
+| Hexagon New | 28 | 29 (−3%) | black screen |
 
 ¹ Rendered incorrectly: Abstract Landscape does not change its colours, and the clock in Knight is unreadable. Part of the work is not done, so the numbers are too low.
+
+<details>
+<summary><b>The same table for a laptop with Intel graphics</b></summary>
+
+| | Wallarium | Waywallen | linux-wallpaperengine |
+|---|---:|---:|---:|
+| **Start time, s** | | | |
+| Abstract Landscape, scene | **0.1** | 2.3 (−94%) | 0.3 (−58%) ¹ |
+| Knight, scene | **0.1** | 2.2 (−95%) | 0.3 (−63%) ¹ |
+| Animated Forest Snow, 4K video | **0.2** | 2.3 (−90%) | 0.5 (−57%) |
+| black_clock, web page | 0.5 | not measured * | 0.5 (−1%) |
+| Hexagon New, web page | 1.6 | not measured * | black screen |
+| **CPU load, % of one core** | | | |
+| Abstract Landscape | 10 | 24 (−57%) | **6** (+83%) ¹ |
+| Knight | 10 | 24 (−60%) | **6** (+53%) ¹ |
+| Animated Forest Snow | **8** | 12 (−32%) | 50 (−84%) |
+| black_clock | **36** | not measured * | 68 (−46%) |
+| Hexagon New | 61 | not measured * | black screen |
+| **Memory use, MiB** | | | |
+| Abstract Landscape | **65** | 91 (−29%) | 161 (−60%) ¹ |
+| Knight | **68** | 109 (−37%) | 162 (−58%) ¹ |
+| Animated Forest Snow | **101** | 117 (−13%) | 309 (−67%) |
+| black_clock | **457** | not measured * | 779 (−41%) |
+| Hexagon New | 440 | not measured * | black screen |
+| **Graphics memory, MiB** | | | |
+| Abstract Landscape | **236** | 476 (−50%) | 487 (−52%) ¹ |
+| Knight | **188** | 374 (−50%) | 432 (−56%) ¹ |
+| Animated Forest Snow | **318** | 471 (−32%) | 529 (−40%) |
+| black_clock | **572** | not measured * | 968 (−41%) |
+| Hexagon New | 856 | not measured * | black screen |
+| **Power of the processor with its graphics over idle, W** | | | |
+| Abstract Landscape | 2.7 | 3.6 (level) | 6.2 (−56%) ¹ |
+| Knight | 2.5 | 2.7 (level) | 4.6 (−46%) ¹ |
+| Animated Forest Snow | 0.8 | 0.4 (level) | 6.9 (−88%) |
+| black_clock | **3.3** | not measured * | 7.8 (−58%) |
+| Hexagon New | 16.6 | not measured * | black screen |
+| **FPS: different frames, higher is better** | | | |
+| Abstract Landscape | 60 | 59 (+1%) | 56 (+7%) ¹ |
+| Knight | 60 | 59 (+1%) | 51 (+18%) ¹ |
+| Animated Forest Snow | 30 | 30 (±0%) | 30 (−1%) |
+| black_clock | **39** | not measured * | 20 (+93%) |
+| Hexagon New | 17 | not measured * | black screen |
+
+\* The web pages did not appear in Waywallen on this laptop; on the desktop computer the same ones work. The laptop's session was faulty at the time, and we did not look for the cause.
+
+Core Ultra 9 285H with Arc 140T graphics, its own 2880×1800 screen, on mains power; two runs each.
+
+</details>
 
 ### A heavy scene: DOOM Visualizer
 
@@ -171,10 +240,11 @@ FPS: average and, in brackets, the worst second. Higher is smoother; the limit i
 
 ### Where the others are better
 
-Waywallen can also take wallpapers from sources other than Steam. linux-wallpaperengine is a single program with no background service.
+Waywallen can also take wallpapers from sources other than Steam. It runs the heavy page Hexagon New slightly more smoothly.
+linux-wallpaperengine is a single program with no background service, and on the laptop it loaded the CPU less with the scenes.
 
-<sub>One 2560×1440 monitor, niri, RTX 4070 SUPER, 60 FPS limit, repeat start with a warm cache; versions as in the DOOM table. DOOM: all measurements on 24 December 2026.
-The five wallpapers: Wallarium on 24 December, the others on the 23rd, on the same computer. [All results and the method](docs/user/benchmarks.md)</sub>
+<sub>niri, 60 FPS limit, repeat start with a warm cache; versions as in the DOOM table. Desktop computer: one 2560×1440 monitor, RTX 4070 SUPER. The five wallpapers: 25 December 2026, the three
+programs in turn; the median of 2–8 runs. DOOM: 24 December. [All results and the method](docs/user/benchmarks.md)</sub>
 
 ## The colours of your wallpaper, in Dux Modular Shell (DMS)
 
