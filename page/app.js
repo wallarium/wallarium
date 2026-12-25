@@ -57,7 +57,10 @@ const worldOf = (s) => (!s.own ? mons[0].id : s.own === mons[0].id ? "sea" : s.o
 /* ---------- Drawing: one WebGL context for all monitors ---------- */
 const gl3 = (() => {
   const canvas = document.createElement("canvas");
-  const gl = query.has("nogl") ? null : canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false, powerPreference: "low-power" });
+  /* Firefox compiles a shader in one call of 140-430 ms. On Linux the system may kill the whole browser for that
+     (SIGXCPU: 50 ms is the limit of a realtime thread), so there the page shows still frames. ?gl draws anyway. */
+  const fragile = /Linux/.test(navigator.userAgent) && /Firefox/.test(navigator.userAgent) && !/Android/.test(navigator.userAgent);
+  const gl = query.has("nogl") || (fragile && !query.has("gl")) ? null : canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false, powerPreference: "low-power" });
   if (!gl) return null;
   const par = gl.getExtension("KHR_parallel_shader_compile");
   const progs = {};
