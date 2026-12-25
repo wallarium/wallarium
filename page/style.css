@@ -38,6 +38,18 @@ img, video { display: block; max-width: 100%; height: auto; }
 .mon { position: absolute; left: 0; top: 0; width: 100%; height: 100%; border-radius: calc(var(--z, 0) * 14px); box-shadow: 0 0 0 calc(var(--z, 0) * 9px) #08080c, 0 0 0 calc(var(--z, 0) * 10px) #ffffff2e, 0 30px 90px calc(var(--z, 0) * 1px) rgb(0 0 0 / .55); }
 .mon .screen { position: absolute; inset: 0; overflow: hidden; border-radius: inherit; background: #08080c center / cover; }
 .lay { position: absolute; inset: 0; width: 100%; height: 100%; display: block; object-fit: cover; background: center / cover; }
+/* A scene without WebGL: a video, a foreground, the sun and the moon. The script moves them by transforms */
+.film { position: absolute; inset: 0; overflow: hidden; pointer-events: none; container-type: size; }
+.film .base, .film .front { position: absolute; inset: -1.2cqh -4.5cqh; will-change: transform; }
+.film .front { width: calc(100% + 9cqh); height: calc(100% + 2.4cqh); max-width: none; object-fit: cover; }
+.film video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; background: center / cover; }
+.sky { position: absolute; inset: 0 0 auto; overflow: hidden; }
+.sunlight, .moonlight { position: absolute; font-size: var(--sun); left: -5em; top: -5em; width: 10em; height: 10em; will-change: transform; }
+.sunlight { background: radial-gradient(circle closest-side, var(--glow) 20%, var(--glow2) 50%, var(--glow0)), radial-gradient(circle, var(--ring) 1.42em, transparent calc(1.42em + 1px)), radial-gradient(circle, var(--ring) 1.84em, transparent calc(1.84em + 1px)), radial-gradient(circle, var(--ring) 2.26em, transparent calc(2.26em + 1px)), radial-gradient(circle, var(--ring) 2.68em, transparent calc(2.68em + 1px)); }
+.sunlight::before, .moonlight::before { content: ""; position: absolute; inset: 4em; border-radius: 50%; }
+.sunlight::before { background: linear-gradient(var(--top) 10%, var(--bottom)); }
+.moonlight { font-size: calc(var(--sun) * .62); background: radial-gradient(circle closest-side, rgb(127 164 255 / .22) 20%, rgb(127 164 255 / .07) 50%, transparent), radial-gradient(circle, rgb(127 164 255 / .045) 1.55em, transparent calc(1.55em + 1px)), radial-gradient(circle, rgb(127 164 255 / .045) 2.1em, transparent calc(2.1em + 1px)), radial-gradient(circle, rgb(127 164 255 / .045) 2.65em, transparent calc(2.65em + 1px)); }
+.moonlight::before { background: radial-gradient(circle at 32% 38%, rgb(130 140 190 / .2) 13%, transparent 15%), radial-gradient(circle at 64% 28%, rgb(130 140 190 / .16) 8%, transparent 10%), radial-gradient(circle at 60% 66%, rgb(130 140 190 / .2) 17%, transparent 19%), radial-gradient(circle at 28% 70%, rgb(130 140 190 / .14) 6%, transparent 8%), linear-gradient(200deg, #fffdf0 25%, #cfdcff 85%); }
 .lay.in { animation: open .75s cubic-bezier(.5, 0, .15, 1); }
 @keyframes open { from { clip-path: circle(0 at var(--cx) var(--cy)); } to { clip-path: circle(var(--cr) at var(--cx) var(--cy)); } }
 .minibar { position: absolute; inset: 6px 8px auto; display: flex; justify-content: space-between; opacity: var(--z, 0); }
@@ -89,7 +101,7 @@ main a, main button, main video, .command, #dock, .sun, .calm { pointer-events: 
 
 /* The first screen: the name stands in the wallpaper, water under it, the picker at the bottom */
 #desk { position: relative; height: 100vh; height: 100svh; min-height: 600px; padding: 0 var(--gap) 16px; display: flex; flex-direction: column; justify-content: flex-end; }
-h1 { position: absolute; left: 4vw; top: 34%; margin: 0; font-size: 21vw; line-height: 1; font-weight: 800; letter-spacing: -.045em; color: var(--w); white-space: nowrap; }
+h1 { transform-origin: 0 0; position: absolute; left: 4vw; top: 34%; margin: 0; font-size: 21vw; line-height: 1; font-weight: 800; letter-spacing: -.045em; color: var(--w); white-space: nowrap; }
 .gl h1 { color: transparent; }
 .hello { display: flex; align-items: flex-end; justify-content: space-between; gap: 1.2rem 2rem; margin-bottom: 1.3rem; transition: opacity .3s; }
 .lede { font-size: clamp(1.15rem, 1.5vw, 1.7rem); line-height: 1.25; font-weight: 650; letter-spacing: -.015em; max-width: 19em; color: var(--w); }
@@ -133,6 +145,10 @@ h1 { position: absolute; left: 4vw; top: 34%; margin: 0; font-size: 21vw; line-h
 /* Sections: the text lies right on the wallpaper */
 .world { position: relative; min-height: 100vh; min-height: 100svh; padding: clamp(7rem, 15vh, 11rem) max(var(--gap), (100vw - 1280px) / 2) clamp(6rem, 13vh, 9rem); color: var(--w); display: flex; flex-direction: column; justify-content: center; font-size: 1.05rem; }
 .world:not(.live) { background: linear-gradient(var(--veil) 0 0), var(--pic) center / cover; }
+/* The film of a section lies over its still frame, under the same shade and the text */
+.world:has(> .film) { isolation: isolate; }
+.world > .film { z-index: -1; }
+.world > .film::after { content: ""; position: absolute; inset: 0; background: var(--veil); }
 .world h2 { font-size: clamp(2.2rem, 3.4vw, 3.6rem); font-weight: 800; line-height: 1.05; letter-spacing: -.045em; width: fit-content; max-width: 16em; }
 .world h3, .world dt { font-weight: 800; letter-spacing: -.02em; }
 .world p { max-width: 36em; }

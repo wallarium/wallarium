@@ -13,17 +13,18 @@ const narrow = matchMedia("(max-width: 900px)");
 const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
 const smooth = (a, b, v) => { v = clamp((v - a) / (b - a)); return v * v * (3 - 2 * v); };
 const mixn = (a, b, k) => a + (b - a) * k;
+const lerp = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t);
 
 /* ---------- Wallpapers. base: where the name stands (part of the height from the middle) on a wide screen and on a phone ---------- */
 const V = ["s", "s2", "t", "m", "a", "oa", "r", "w", "h"];
 const pal = (str) => Object.fromEntries(str.split(" ").map((c, i) => [V[i], c]));
 const WALLS = [
   { id: "sea", base: [-.114, .10] },
-  { id: "dunes", base: [-.075, .14], light: true, pal: pal("#fff8ec #fbe0c6 #451a3c #7a4a60 #bf2c4c #ffffff #f3c8a4 #451a3c #8f1740") },
-  { id: "winter", base: [-.02, .15], pal: pal("#0b2733 #154353 #eafcff #a8cdd6 #ffc261 #3a2000 #061722 #ffffff #ffc261") },
+  { id: "dunes", front: true, base: [-.075, .14], light: true, pal: pal("#fff8ec #fbe0c6 #451a3c #7a4a60 #bf2c4c #ffffff #f3c8a4 #451a3c #8f1740") },
+  { id: "winter", front: true, base: [-.02, .15], pal: pal("#0b2733 #154353 #eafcff #a8cdd6 #ffc261 #3a2000 #061722 #ffffff #ffc261") },
   { id: "rain", base: [-.08, .08], pal: pal("#1b1233 #2f2052 #f8edff #c3b2da #ff7dac #3b0520 #0e0920 #ffffff #ff9dc1") },
-  { id: "deep", base: [-.08, .08], pal: pal("#08193c #11305f #e6f5ff #a0bfe3 #72d3ff #02223d #030b20 #ffffff #ffb3d6") },
-  { id: "woods", base: [-.10, .08], pal: pal("#0b2625 #174340 #eaf8e6 #a5c9b8 #ebe47c #24260a #051514 #ffffff #ebe47c") },
+  { id: "deep", front: true, base: [-.08, .08], pal: pal("#08193c #11305f #e6f5ff #a0bfe3 #72d3ff #02223d #030b20 #ffffff #ffb3d6") },
+  { id: "woods", front: true, base: [-.10, .08], pal: pal("#0b2625 #174340 #eaf8e6 #a5c9b8 #ebe47c #24260a #051514 #ffffff #ebe47c") },
 ];
 /* The colours of the sea depend on the hour: 0 day, .35 sunset, .6 dusk, 1 night */
 const HOURS = [
@@ -54,13 +55,133 @@ const SECT = [["desk", null], ["app", "dunes"], ["features", "winter"], ["race",
   .map(([id, own]) => ({ el: $(id), own, calm: [...$(id).querySelectorAll(".calm")].map((el) => { const r = document.createRange(); r.selectNodeContents(el); return r; }) }));
 const worldOf = (s) => (!s.own ? mons[0].id : s.own === mons[0].id ? "sea" : s.own);
 
+/* ---------- Films: the scenes without WebGL ---------- */
+/* Firefox compiles a shader in one call of 140-430 ms. On Linux the system may kill the whole browser for that
+   (SIGXCPU: 50 ms is the limit of a realtime thread), so there a scene is a looped video (made by film.mjs) under a still
+   foreground, and they follow the pointer by different distances. ?gl draws with WebGL anyway, ?nogl leaves still frames. */
+const fragile = /Linux/.test(navigator.userAgent) && /Firefox/.test(navigator.userAgent) && !/Android/.test(navigator.userAgent);
+const films = fragile && !query.has("gl") && !query.has("nogl");
+const awake = () => !S.user && !S.battery && !document.hidden;
+/* The videos of the sea lie one over another; each covers the previous ones between these hours, as in the shader */
+const SEA_FILMS = [["sea.day", -2, -1], ["sea.sunset", 0, .35], ["sea.dusk", .35, .6], ["sea.night", .62, .95]];
+/* The sea: the colours of the sun (top, bottom) and of the sky at the horizon by hour, the same as in the shader */
+const SUN = [["#ffffff", "#fff0a8", "#ffe08a", "#ffc070"], ["#fff0b0", "#ff9a3c", "#ff5f86", "#ff5f86"], ["#9adcf6", "#ffd27a", "#ffc08a", "#6f93e0"]];
+const byHour = (colors) => SEA_FILMS.slice(1).reduce((c, [, a, b], i) => lerp(c, rgb(colors[i + 1]), smooth(a, b, S.hour)), rgb(colors[0]));
+const FILM_ASPECT = 1.6, FILM_HORIZON = -.032, SIDE = .045, EDGE = .012; /* SIDE, EDGE: how far the layers stick out, in heights */
+class Film {
+  constructor(id) {
+    this.id = id; this.on = false;
+    this.el = document.createElement("div"); this.el.className = "film"; this.el.setAttribute("aria-hidden", "true");
+    const layer = (name, parent) => { const e = document.createElement("div"); e.className = name; parent.append(e); return e; };
+    this.base = layer("base", this.el);
+    this.clips = (id === "sea" ? SEA_FILMS : [[id, -2, -1]]).map(([name, from, to]) => {
+      const v = document.createElement("video");
+      v.muted = v.loop = v.playsInline = true; v.preload = "none"; v.tabIndex = -1;
+      v.innerHTML = `<source src="${file(`film/${name}.webm`)}" type='video/webm; codecs="av01.0.08M.10"'><source src="${file(`film/${name}.mp4`)}" type="video/mp4">`;
+      for (const type of ["playing", "pause"]) v.addEventListener(type, () => { this.preload(); status(); });
+      this.base.append(v);
+      return { v, name, from, to, seen: false };
+    });
+    if (id === "sea") { this.sky = layer("sky", this.el); this.sun = layer("sunlight", this.sky); this.moon = layer("moonlight", this.sky); }
+    if (wall(id).front) { this.front = new Image(); this.front.className = "front"; this.front.alt = ""; this.front.src = file(`film/${id}.front.webp`); this.el.append(this.front); }
+    this.tone();
+  }
+  /* If a video does not play, its first frame stays, and the rest still moves */
+  get moves() { return this.clips.some(({ v }) => !v.paused && v.readyState > 2); }
+  /* The other hours are loaded when the first one plays */
+  preload() { if (this.moves) for (const c of this.clips) if (c.v.preload === "none") { this.picture(c); c.v.preload = "auto"; } }
+  picture(c) { c.v.style.backgroundImage = `url(${file(`film/${c.name}.webp`)})`; }
+  size(w, h) {
+    if (this.w === w && this.h === h) return;
+    this.w = w; this.h = h;
+    if (!this.sky) return;
+    const wide = Math.max(h * (1 + 2 * EDGE), (w + h * 2 * SIDE) / FILM_ASPECT);
+    this.sky.style.height = `${h / 2 - FILM_HORIZON * wide}px`;
+    this.el.style.setProperty("--sun", `${seaSky(w / h).R * h}px`);
+    this.move();
+  }
+  tone() {
+    this.hour = S.hour;
+    this.clips.forEach((c) => { c.part = smooth(c.from, c.to, S.hour); c.v.style.opacity = c.part; });
+    this.clips.forEach((c, i) => { c.seen = c.part > 0 && !this.clips.slice(i + 1).some((o) => o.part === 1); if (c.seen) this.picture(c); });
+    if (this.sky) {
+      const [top, bottom, sky] = SUN.map(byHour), night = smooth(.72, 1, S.hour), set = (k, c, a = 1) => this.el.style.setProperty(k, `rgb(${c.map(Math.round).join(" ")} / ${a})`);
+      set("--top", top); set("--bottom", bottom); set("--ring", lerp(sky, top, .4), .105 * (1 - night));
+      set("--glow", bottom, .1 * (1 - night)); set("--glow2", bottom, .035 * (1 - night)); set("--glow0", bottom, 0);
+      this.moon.style.opacity = smooth(.7, .85, S.hour);
+      this.move();
+    }
+    this.play(this.on);
+  }
+  play(on) {
+    this.on = on;
+    const lead = this.clips.find(({ v }) => !v.paused && v.readyState > 1);
+    for (const c of this.clips) {
+      if (!on || !c.seen) c.v.pause();
+      else if (c.v.paused) {
+        if (lead) c.v.currentTime = lead.v.currentTime; /* the waves of both hours go together */
+        c.v.play().catch(() => {});
+      }
+    }
+  }
+  /* Called for each frame: only transforms. The distances are parts of the height, as in the shaders */
+  move() {
+    const { h } = this, go = (el, x, y) => { el.style.transform = `translate3d(${(x * h).toFixed(2)}px, ${(y * h).toFixed(2)}px, 0)`; };
+    if (!h) return;
+    if (!this.sky) go(this.base, -look[0] * EDGE, -look[1] * EDGE);
+    else {
+      go(this.base, -look[0] * .02, 0);
+      const { sun, moon } = seaSky(this.w / h), mid = this.w / h / 2;
+      go(this.sun, mid + sun[0] - look[0] * .014, .5 - sun[1] - look[1] * .014);
+      go(this.moon, mid + moon[0] - look[0] * .012, .5 - moon[1] - look[1] * .012);
+    }
+    if (this.front) go(this.front, -look[0] * SIDE, 0);
+  }
+}
+/* The scene as it is now, for a small picture. Without a loaded frame there is nothing to draw */
+const filmPicture = (film, c) => {
+  const shown = film.clips.filter((o) => o.seen && o.v.readyState > 1);
+  if (!shown.length) return false;
+  const { width: w, height: h } = c.canvas;
+  for (const { v, part } of shown) { c.globalAlpha = part; cover(c, v, v.videoWidth, v.videoHeight); }
+  c.globalAlpha = 1;
+  if (film.front?.naturalWidth) cover(c, film.front, film.front.naturalWidth, film.front.naturalHeight);
+  if (film.sky) {
+    const { sun, moon, R } = seaSky(w / h), night = S.hour > .85, [x, y] = night ? moon : sun, r = R * h * (night ? .62 : 1), top = (.5 - y) * h - r;
+    const fill = c.createLinearGradient(0, top, 0, top + 2 * r);
+    [[0, SUN[0]], [1, SUN[1]]].forEach(([at, colors]) => fill.addColorStop(at, night ? "#e6ecf8" : `rgb(${byHour(colors).map(Math.round)})`));
+    c.save(); c.beginPath(); c.rect(0, 0, w, h / 2 - FILM_HORIZON * Math.max(h, w / FILM_ASPECT)); c.clip();
+    c.beginPath(); c.arc(w / 2 + x * h, top + r, r, 0, 7); c.fillStyle = fill; c.fill(); c.restore();
+  }
+  return true;
+};
+const cover = (c, image, iw, ih) => { const { width: w, height: h } = c.canvas, k = Math.max(w / iw, h / ih); c.drawImage(image, (w - iw * k) / 2, (h - ih * k) / 2, iw * k, ih * k); };
+/* Only the films on screen play; the one of the next section is loaded shortly before it */
+const allFilms = () => [...mons.map((m) => m.film), ...SECT.map((s) => s.film), peek?.film].filter(Boolean);
+const roll = () => {
+  if (!films) return;
+  for (const m of mons) m.film.play(m.running && (m !== mons[0] || scrollY < vh));
+  for (const s of SECT.slice(1)) {
+    const r = s.el.getBoundingClientRect(), id = worldOf(s);
+    if (s.film && s.film.id !== id) { s.film.el.remove(); s.film = null; }
+    if (!s.film && awake() && r.bottom > -vh / 2 && r.top < vh * 1.5) { s.film = new Film(id); s.el.append(s.film.el); }
+    s.film?.size(r.width, r.height);
+    s.film?.play(awake() && r.bottom > 0 && r.top < vh);
+  }
+  peek?.film?.play(awake());
+};
+const moveFilms = (force) => {
+  for (const f of allFilms()) { if (f.sky && f.hour !== S.hour) f.tone(); if (f.on || force) f.move(); }
+  if (!mons[0].film.on && !force) return;
+  /* The name is laid out for the whole screen; with two monitors it goes into the first one */
+  const [x, y, w, h] = mons[0].rect, a = nameAt(mons[0].id, vw / vh), b = nameAt(mons[0].id, w / h);
+  nameEl.style.transform = `translate3d(${(x + (b.x - look[0] * .02) * h - a.x * vh).toFixed(2)}px, ${(y + (b.y - .8325 * b.f - look[1] * .006) * h - (a.y - .8325 * a.f) * vh).toFixed(2)}px, 0) scale(${b.f * h / (a.f * vh)})`;
+};
+
 /* ---------- Drawing: one WebGL context for all monitors ---------- */
 const gl3 = (() => {
   const canvas = document.createElement("canvas");
-  /* Firefox compiles a shader in one call of 140-430 ms. On Linux the system may kill the whole browser for that
-     (SIGXCPU: 50 ms is the limit of a realtime thread), so there the page shows still frames. ?gl draws anyway. */
-  const fragile = /Linux/.test(navigator.userAgent) && /Firefox/.test(navigator.userAgent) && !/Android/.test(navigator.userAgent);
-  const gl = query.has("nogl") || (fragile && !query.has("gl")) ? null : canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false, powerPreference: "low-power" });
+  const gl = films || query.has("nogl") ? null : canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false, powerPreference: "low-power" });
   if (!gl) return null;
   const par = gl.getExtension("KHR_parallel_shader_compile");
   const progs = {};
@@ -162,9 +283,11 @@ class Monitor {
   }
   show(id, from) {
     this.id = id;
-    const old = this.lay, lay = document.createElement("canvas");
-    lay.className = "lay"; lay.style.backgroundImage = `url(${still(id)})`; lay.width = lay.height = 1;
-    this.ctx = lay.getContext("2d"); this.lay = lay; this.drawn = false;
+    const old = this.lay, film = films ? new Film(id) : null, lay = film ? film.el : document.createElement("canvas");
+    lay.classList.add("lay"); this.film = film;
+    if (film) film.size(this.rect[2], this.rect[3]);
+    else { lay.style.backgroundImage = `url(${still(id)})`; lay.width = lay.height = 1; this.ctx = lay.getContext("2d"); }
+    this.lay = lay; this.drawn = false;
     this.screen.append(lay);
     const drop = () => { for (const n of [...this.screen.children]) if (n !== this.lay) n.remove(); };
     if (old && from && !quiet.matches) {
@@ -175,8 +298,8 @@ class Monitor {
       lay.addEventListener("animationend", () => { if (this.lay === lay) drop(); }, { once: true });
     } else drop();
   }
-  get running() { return this.on && !S.user && !S.battery && !document.hidden && !(S.game && this === mons[0]); }
-  place([x, y, w, h]) { this.rect = [x, y, w, h]; Object.assign(this.el.style, { left: `${x}px`, top: `${y}px`, width: `${w}px`, height: `${h}px` }); }
+  get running() { return this.on && awake() && !(S.game && this === mons[0]); }
+  place([x, y, w, h]) { this.rect = [x, y, w, h]; Object.assign(this.el.style, { left: `${x}px`, top: `${y}px`, width: `${w}px`, height: `${h}px` }); this.film?.size(w, h); }
   /* Which worlds are visible: usually one, two at the edge of sections, and each draws only its own part */
   layers(k) {
     if (this !== mons[0]) return [{ id: this.id, k: 0 }];
@@ -235,7 +358,6 @@ const paintAll = () => {
 
 /* ---------- Layout: one monitor over the whole screen, or a room with two ---------- */
 let zTarget = 0, zFrom = 0, zStart = 0;
-const lerp = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t);
 const placeName = () => { const n = nameAt(mons[0].id, vw / vh); Object.assign(nameEl.style, { fontSize: `${n.f * vh}px`, left: `${n.x * vh}px`, top: `${(n.y - .8325 * n.f) * vh}px` }); };
 const layout = () => {
   const e = S.z, full = [0, 0, vw, vh], dock = $("dock").offsetHeight;
@@ -269,11 +391,13 @@ const stepZoom = (now) => {
 /* ---------- Frames ---------- */
 let last = 0, frames = 0, fpsAt = 0, slow = 0;
 const fpsEl = $("fps");
+if (films) fpsEl.removeAttribute("title"); /* a film has no frame rate of the page to show */
 const status = () => {
   body.classList.toggle("paused", S.user || S.battery);
   $("play").setAttribute("aria-label", say(S.user || S.battery ? "resume" : "pause"));
   if (!mons[0].running) fpsEl.textContent = say("paused");
-  else if (!gl3) fpsEl.textContent = say("still");
+  else if (!gl3) { const moving = films && allFilms().some((f) => f.moves); fpsEl.textContent = say(moving ? "film" : "still"); }
+  roll();
 };
 const FRAME = 1000 / 30;
 const tick = (now) => {
@@ -288,6 +412,7 @@ const tick = (now) => {
     dirty = true; paintAll();
   }
   look[0] += (mouse[0] - look[0]) * .07; look[1] += (mouse[1] - look[1]) * .07;
+  if (films) { if (force) roll(); moveFilms(force); }
   let drew = false;
   mons.forEach((m, i) => { if (m.on && m.draw(dt, force) && i === 0) drew = true; });
   placeSun();
@@ -312,7 +437,7 @@ addEventListener("resize", resize);
 const sun = $("sun");
 let grab = null;
 const placeSun = () => {
-  const show = !!gl3 && mons[0].id === "sea" && !S.dual && S.z === 0 && scrollY < vh;
+  const show = (!!gl3 || films) && mons[0].id === "sea" && !S.dual && S.z === 0 && scrollY < vh;
   if (sun.hidden === show) sun.hidden = !show;
   if (!show) return;
   const q = seaSky(vw / vh), night = S.hour > .85, [x, y] = night ? q.moon : q.sun, c = night ? .012 : .014;
@@ -369,16 +494,20 @@ bad.addEventListener("click", () => {
 cards.append(bad);
 /* The card under the pointer comes alive */
 let peek = null;
-const stopPeek = () => { if (peek) { clearInterval(peek.timer); peek.canvas.remove(); peek = null; } };
+const stopPeek = () => { if (peek) { clearInterval(peek.timer); peek.view.remove(); peek = null; } };
 cards.addEventListener("pointerover", (e) => {
   const b = e.target.closest(".card");
   if (e.pointerType !== "mouse" || peek?.b === b) return;
   stopPeek();
-  if (!b?.dataset.id || S.user || S.battery || !gl3) return;
+  if (!b?.dataset.id || S.user || S.battery || !(gl3 || films)) return;
+  if (films) {
+    const film = new Film(b.dataset.id); b.querySelector("img").after(film.el);
+    film.size(b.clientWidth, b.clientHeight); peek = { b, view: film.el, film }; roll(); return;
+  }
   const canvas = document.createElement("canvas"); canvas.width = 320; canvas.height = 200; canvas.style.visibility = "hidden";
   const ctx = canvas.getContext("2d"); let t = 40;
   b.querySelector("img").after(canvas);
-  peek = { b, canvas, timer: setInterval(() => { if (document.hidden || !gl3.ready(b.dataset.id)) return; gl3.draw(b.dataset.id, 320, 200, t += .04, [0, 0]); gl3.copy(ctx, 320, 200); canvas.style.visibility = ""; }, 40) };
+  peek = { b, view: canvas, timer: setInterval(() => { if (document.hidden || !gl3.ready(b.dataset.id)) return; gl3.draw(b.dataset.id, 320, 200, t += .04, [0, 0]); gl3.copy(ctx, 320, 200); canvas.style.visibility = ""; }, 40) };
 });
 cards.addEventListener("pointerleave", stopPeek);
 
@@ -452,9 +581,11 @@ const openGame = () => {
   setTimeout(() => {
     gameEl.classList.remove("move"); if (!run) return; S.game = true; status();
     /* The frame on which the wallpaper stopped */
-    const u = gameEl.querySelector(".under canvas"), c = u.getContext("2d"), src = mons[0].lay, sw = src.width, sh = src.height;
-    const img = sw > 2 ? src : cards.querySelector(`[data-id=${mons[0].id}] img`), iw = sw > 2 ? sw : img.naturalWidth, ih = sw > 2 ? sh : img.naturalHeight;
-    const k = Math.max(u.width / iw, u.height / ih); c.drawImage(img, (u.width - iw * k) / 2, (u.height - ih * k) / 2, iw * k, ih * k);
+    const c = gameEl.querySelector(".under canvas").getContext("2d"), { film, lay } = mons[0];
+    if (!(film && filmPicture(film, c))) {
+      const img = !film && lay.width > 2 ? lay : cards.querySelector(`[data-id=${mons[0].id}] img`);
+      cover(c, img, img.naturalWidth || img.width, img.naturalHeight || img.height);
+    }
     c.fillStyle = "#0b0b12d0"; c.beginPath(); c.arc(240, 150, 74, 0, 7); c.fill(); c.fillStyle = "#fff"; c.fillRect(214, 116, 18, 68); c.fillRect(248, 116, 18, 68);
     if (inMonitor()) toast(say("windowed"));
   }, quiet.matches ? 0 : 460);
