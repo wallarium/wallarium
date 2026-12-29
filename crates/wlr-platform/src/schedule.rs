@@ -1172,9 +1172,12 @@ impl Schedule {
         }
     }
 
-    pub(crate) fn cancel_pending(&mut self) {
-        // Resize drains the old native receipt. Preserve the previous frame cap.
+    /// The presenter configured its surface: the images are new, and the first
+    /// present of new images waits for no earlier frame. The old native receipt is
+    /// drained; the frame cap stays.
+    pub(crate) fn surface_configured(&mut self) {
         self.pending_poll = None;
+        self.permission = true;
     }
 
     fn attempt_deadline(&self) -> Instant {
@@ -2404,7 +2407,7 @@ mod tests {
         let cap = schedule.next_frame;
         schedule.permission = true;
         schedule.completed(now, now, PresentOutcome::Pending);
-        schedule.cancel_pending(); // Resize retains the same registered native owner.
+        schedule.surface_configured(); // Resize retains the same registered native owner.
         assert_eq!(schedule.next_frame, cap);
         assert!(schedule.durable_receipt_wake);
         schedule.receipt_ready(now);
@@ -2448,7 +2451,7 @@ mod tests {
         schedule.permission = true; // Actual callback.
         assert!(schedule.ready(native));
         schedule.completed(native, native, PresentOutcome::Pending);
-        schedule.cancel_pending(); // Successful resize cancels the old request.
+        schedule.surface_configured(); // Successful resize cancels the old request.
         schedule.receipt_ready(native);
         assert_eq!(schedule.next_frame, cap);
         assert!(
@@ -2604,6 +2607,28 @@ mod tests {
         assert!(!schedule.ready(timeout + Duration::from_secs(1)));
     }
 
+    /// The compositor never asks for a frame while the monitor is off. New images
+    /// need no permission for their first frame, and only for that one.
+    #[test]
+    fn a_configured_surface_presents_once_without_a_frame_callback() {
+        let now = Instant::now();
+        let interval = Duration::from_millis(50);
+        let mut schedule = Schedule::new(now, 20, Backend::Feedback);
+        assert!(schedule.ready(now), "the first frame of a surface");
+        schedule.completed(now, now, PresentOutcome::Presented);
+        assert!(
+            !schedule.ready(now + interval * 100),
+            "no callback, no frame"
+        );
+
+        schedule.surface_configured();
+        assert!(!schedule.ready(now), "the frame cap stays");
+        let second = now + interval;
+        assert!(schedule.ready(second), "new images wait for no callback");
+        schedule.completed(second, second, PresentOutcome::Presented);
+        assert!(!schedule.ready(second + interval * 100));
+    }
+
     #[test]
     fn resize_cancels_pending_poll_without_erasing_previous_cap() {
         let now = Instant::now();
@@ -2617,7 +2642,7 @@ mod tests {
         schedule.completed(request, request, PresentOutcome::Pending);
         let resized = request + Duration::from_millis(1);
         assert!(!schedule.ready(resized));
-        schedule.cancel_pending();
+        schedule.surface_configured();
         assert!(schedule.pending_poll.is_none());
         assert_eq!(
             schedule.next_frame, previous_cap,

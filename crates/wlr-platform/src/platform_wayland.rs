@@ -808,9 +808,7 @@ where
                     .map_err(|error| presenter("replace surface", error))?;
                 if moved {
                     state.adopt(incoming, size)?;
-                    schedule.cancel_pending();
-                    // The first commit of a surface waits for no frame callback.
-                    schedule.permission = true;
+                    schedule.surface_configured();
                 } else if let Some(order) = &mut state.order {
                     order.confirmed();
                 }
@@ -1021,7 +1019,7 @@ where
                         break StopReason::Requested;
                     }
                     R::resize(renderer, size).map_err(|e| presenter("resize", e))?;
-                    schedule.cancel_pending();
+                    schedule.surface_configured();
                 } else {
                     let old_output = state.selected_output.clone();
                     let old_surface = state.target().surface().clone();
@@ -1153,9 +1151,6 @@ where
                     state.visual_diagnostic = Some(diagnostic);
                     state.frame_ready = false;
                     state.discard_uncommitted_frame_requests();
-                }
-                if !state.visual.fenced() {
-                    admit_submission_request(renderer, &mut schedule, state.closed);
                 }
             }
             prepare_attempt(

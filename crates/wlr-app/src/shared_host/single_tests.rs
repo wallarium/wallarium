@@ -34,8 +34,8 @@ enum Step {
     },
     /// The platform resizes the surface.
     Resize(wlr_platform::SurfaceSize),
-    /// The platform asks for the submission request.
-    Request,
+    /// The picture on the surface answers the manager's confirmation.
+    Stands,
     /// One native present of the current content.
     Present,
     Interval(Duration),
@@ -110,14 +110,13 @@ fn receipt(
 
 /// The former Scene/Video window's managed calls in order (`managed`,
 /// `prepare_managed_frame`, `visual_state`, `resize`,
-/// `take_submission_request`, `present`, `fence_visual`, `visual_withdrawn`,
+/// `present`, `fence_visual`, `visual_withdrawn`,
 /// `frame_interval_changed`, `shutdown`).
 struct Window {
     control: WorkerControl,
     scene_fence_capable: bool,
     bound: Option<wlr_platform::VisualBinding>,
     identity: Option<Option<u64>>,
-    request: worker::SubmissionRequest,
     size: [u32; 2],
     fenced: bool,
     withdrawal: Option<wlr_platform::VisualWithdrawalRequest>,
@@ -131,7 +130,6 @@ impl Window {
             scene_fence_capable,
             bound: None,
             identity: None,
-            request: worker::SubmissionRequest::default(),
             size,
             fenced: false,
             withdrawal: None,
@@ -176,12 +174,7 @@ impl Window {
                     self.supported(),
                 )))
             }
-            Step::Request => {
-                if !self.fenced {
-                    self.request.take(Some(control));
-                }
-                Outcome::Done
-            }
+            Step::Stands => outcome(control.picture_stands()),
             Step::Present => {
                 let submission = control.submission_identity();
                 outcome(control.first_present_submitted(submission))
@@ -304,10 +297,7 @@ impl Single {
                 self.size = requested;
                 outcome(member.geometry_changed(size))
             }
-            Step::Request => {
-                member.take_repaint();
-                Outcome::Done
-            }
+            Step::Stands => outcome(member.confirm()),
             Step::Present => {
                 let lane = self.lane();
                 let member = &mut self.member;
@@ -423,14 +413,11 @@ fn scenarios() -> Vec<Scenario> {
                     generation: None,
                 },
                 ready,
-                Request,
                 Command(Manager::Activate),
-                Request,
                 Present,
                 Command(Manager::Confirm),
-                Request,
-                Request,
-                Present,
+                Stands,
+                Stands,
                 Command(Manager::PermitAudio),
                 Present,
                 Interval(Duration::from_millis(16)),
@@ -738,58 +725,135 @@ fn single_control_reads_the_worker_policy_and_permission() {
     assert!(member.desktop_paused);
 }
 
-/// A new submission identity (activation, a confirmation) asks for exactly
-/// one frame even when the surface already shows the current content; a
-/// stopping worker asks for none.
+/// With the monitor off the compositor asks for no second frame. The manager
+/// confirms the change, and the picture on the surface answers.
 #[test]
-fn single_submission_identity_requests_one_frame_per_identity() {
+fn the_standing_picture_answers_the_confirmation_without_another_frame() {
+    let (mut member, control, events) = single(true);
+    member.ready = true;
+    member.continuous = true;
+    member.prepare([8, 4]).expect("prepared");
+    command(&control, Manager::Activate, None);
+    assert!(!member.confirm().expect("nothing on the surface yet"));
+    show(&mut member);
+    let _ = events.try_iter().count();
+
+    command(&control, Manager::Confirm, None);
+    assert!(member.confirm().expect("the picture stands"));
+    assert!(!member.confirm().expect("once per confirmation"));
+    assert_eq!(presents(&events), [(2, 1)]);
+    command(&control, Manager::PermitAudio, None);
+    assert!(
+        member.report_present(None).is_err(),
+        "a present needs a frozen submission"
+    );
+}
+
+/// The pause of an idle desktop can come between the first frame and the
+/// confirmation. The picture is there all the same.
+#[test]
+fn a_paused_picture_answers_the_confirmation() {
+    let (mut member, control, events) = single(true);
+    member.ready = true;
+    member.prepare([8, 4]).expect("prepared");
+    command(&control, Manager::Activate, None);
+    show(&mut member);
+    command(&control, Manager::Pause, None);
+    assert!(member.observe_policy() && !member.presentation_allowed());
+    let _ = events.try_iter().count();
+    command(&control, Manager::Confirm, None);
+    assert!(member.confirm().expect("the picture stands"));
+    assert_eq!(presents(&events), [(2, 1)]);
+}
+
+/// A page that reloads with the monitor off prepares again under the picture it
+/// had; the manager's deadline for it must not end the wallpaper.
+#[test]
+fn the_standing_picture_answers_for_a_source_prepared_again() {
+    let (mut member, control, events) = single(false);
+    member.ready = true;
+    member.source_generation = Some(1);
+    member.prepare([8, 4]).expect("prepared");
+    command(&control, Manager::Activate, None);
+    show(&mut member);
+    command(&control, Manager::Confirm, None);
+    assert!(member.confirm().expect("confirmed"));
+    command(&control, Manager::PermitAudio, None);
+    let _ = events.try_iter().count();
+
+    member.source_generation = Some(2);
+    member.ready = false;
+    member.prepare([8, 4]).expect("a new sequence");
+    assert!(!member.confirm().expect("not prepared yet"));
+    member.ready = true;
+    member.prepare([8, 4]).expect("prepared again");
+    assert!(member.confirm().expect("the picture stands"));
+    assert_eq!(presents(&events), [(3, 1)]);
+}
+
+/// New images hold nothing: the confirmation waits for their first frame.
+#[test]
+fn a_configured_surface_answers_only_with_its_own_frame() {
+    let (mut member, control, events) = single(true);
+    member.ready = true;
+    member.prepare([8, 4]).expect("prepared");
+    command(&control, Manager::Activate, None);
+    show(&mut member);
+    let _ = events.try_iter().count();
+    member.resized().expect("new images of the same size");
+    command(&control, Manager::Confirm, None);
+    assert!(!member.confirm().expect("no picture yet"));
+    assert!(member.frame_pending());
+    assert!(presents(&events).is_empty());
+    show(&mut member);
+    assert_eq!(presents(&events), [(2, 1)]);
+}
+
+/// An idle display thread has no frame and no deadline to wake it with the
+/// monitor off: the confirmation wakes it.
+#[test]
+fn a_confirmation_wakes_the_display() {
+    struct Count(AtomicU64);
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
     let (mut member, control, _events) = single(true);
     member.ready = true;
     member.prepare([8, 4]).expect("prepared");
-    assert!(member.take_repaint(), "initial repaint and identity");
+    command(&control, Manager::Activate, None);
+    show(&mut member);
+    let count = Arc::new(Count(AtomicU64::new(0)));
+    let _registration = control.register_presentation_waker(Waker::from(Arc::clone(&count)));
+    command(&control, Manager::Confirm, None);
+    assert_eq!(count.0.load(Ordering::Acquire), 1);
+}
+
+/// One native present of the current content.
+fn show(member: &mut Member) {
     let lane = LaneSample {
         lifetime: member.lifetime,
         generation: member.generation,
         demand: member.demand,
         publication: [1, 1],
     };
-    command(&control, Manager::Activate, None);
-    let context = member.freeze(lane).expect("allowed");
-    super::tests::presented(&mut member, lane, true, context).expect("presented");
-    assert!(!member.frame_pending(), "current content shown");
-    assert!(!member.take_repaint(), "same identity");
-    command(&control, Manager::Confirm, None);
-    assert!(member.take_repaint(), "the confirmation needs a frame");
-    assert!(member.frame_pending());
-    assert!(!member.take_repaint(), "once per identity");
-    control
-        .command_for_test(&json!({"command":"stop"}))
-        .expect("stop");
-    assert!(!member.take_repaint(), "a stopping worker asks for nothing");
+    let frozen = member.freeze(lane).expect("allowed");
+    super::tests::presented(member, lane, true, frozen).expect("presented");
 }
 
-/// The single output has no confirmed-present message: the manager confirms
-/// by a new submission identity, so the source hears nothing here.
-#[test]
-fn single_confirmation_is_not_a_group_message() {
-    let (mut member, _control, events) = single(true);
-    let output = member.control.as_ref().expect("managed");
-    let mut heard = false;
-    assert_eq!(
-        output
-            .confirm_presented((1, 1, 0), |_| heard = true)
-            .expect("no confirmation step"),
-        PresentConfirmation::Idle
-    );
-    assert!(!heard);
-    assert!(
-        member.report_present(None).is_err(),
-        "a first present needs a frozen submission"
-    );
-    assert_eq!(
-        names(&events.try_iter().collect::<Vec<_>>()),
-        ["configuring@1"]
-    );
+/// The submission identities reported since the last look.
+fn presents(events: &Receiver<Value>) -> Vec<(u64, u64)> {
+    events
+        .try_iter()
+        .filter(|event| event["event"] == "first-present-submitted")
+        .map(|event| {
+            (
+                event["sequence"].as_u64().expect("sequence"),
+                event["confirmation"].as_u64().expect("confirmation"),
+            )
+        })
+        .collect()
 }
 
 /// An unclean surface end reports an unclean native retirement.
@@ -838,10 +902,8 @@ fn single_after_confirmed_present() -> (Single, Receiver<Value>) {
             generation: Some(1),
         },
         Step::Command(Manager::Activate),
-        Step::Request,
         Step::Present,
         Step::Command(Manager::Confirm),
-        Step::Request,
         Step::Present,
     ] {
         assert_eq!(single.step(step), Outcome::Done, "{step:?}");

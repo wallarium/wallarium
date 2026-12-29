@@ -230,8 +230,10 @@ enum Progress {
     Shows,
     /// Its process is on its way.
     Coming,
-    /// Nothing comes until the user asks for it: stopped, unplugged, or failed.
+    /// The user stopped or unplugged it: the wallpaper comes when the output is back.
     Rests,
+    /// The service tries the wallpaper no more.
+    Failed,
 }
 
 /// What a change waits for on one output.
@@ -1029,7 +1031,7 @@ impl Desk {
             let wanted = stand.wanted.as_ref();
             let planned = state.planned(output);
             let held = planned.is_some()
-                && stand.progress != Progress::Rests
+                && matches!(stand.progress, Progress::Shows | Progress::Coming)
                 && same_wallpaper(planned.as_ref(), wanted);
             // Nobody waits for it, and it is another one than the service went back to:
             // a wallpaper of the file that was stopped until now, say.
@@ -1067,8 +1069,8 @@ impl Desk {
     /// What has become of the outputs that later commands took over from a change.
     /// One that owes no picture holds nothing up if the service wants the wallpaper of
     /// the change: it shows it, or rests, and what it is to show once it runs is
-    /// another wish than that it runs. If the service wants another one, the change
-    /// came to nothing.
+    /// another wish than that it runs. If the service wants another one or has given
+    /// the wallpaper up, the change came to nothing.
     fn follow_taken_over(&self, now: impl Fn(&str) -> Stand) -> Option<Undone> {
         let mut state = self.state();
         // Something is still on its way to the service: it may owe another picture
@@ -1090,7 +1092,8 @@ impl Desk {
                     waits.insert(output, Wait::From(revision));
                 } else if change.chosen.contains(&output)
                     && let Some(planned) = state.planned(&output)
-                    && !same_wallpaper(Some(&planned), stand.wanted.as_ref())
+                    && (stand.progress == Progress::Failed
+                        || !same_wallpaper(Some(&planned), stand.wanted.as_ref()))
                 {
                     // One at a time: the plan without it comes first.
                     let undone = state.undo(index, output, None);
@@ -1962,8 +1965,7 @@ impl Server {
     fn stand(&self, output: &str) -> Stand {
         let rests = !self.enabled.contains(output)
             // An output whose process only starts counts as absent in the topology.
-            || self.seen_outputs.connected(output) == Some(false)
-            || self.launch_stop(output).is_some();
+            || self.seen_outputs.connected(output) == Some(false);
         Stand {
             owed: self.rejections.owed(output),
             wanted: self.desired.get(output).cloned(),
@@ -1971,6 +1973,8 @@ impl Server {
                 Progress::Shows
             } else if rests {
                 Progress::Rests
+            } else if self.launch_stop(output).is_some() {
+                Progress::Failed
             } else {
                 Progress::Coming
             },

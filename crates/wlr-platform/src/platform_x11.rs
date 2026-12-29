@@ -637,7 +637,7 @@ where
                         break StopReason::Requested;
                     }
                     R::resize(renderer, size).map_err(|error| presenter("resize", error))?;
-                    schedule.cancel_pending();
+                    schedule.surface_configured();
                 } else {
                     let target = Arc::clone(state.target());
                     if initialize_presenter(
@@ -715,7 +715,6 @@ where
                 if let Some(request) = renderer.take_visual_withdrawal_request() {
                     return Err(refuse_withdrawal(renderer, &mut state.visual, request));
                 }
-                admit_submission_request(renderer, &mut schedule, false);
             }
             prepare_attempt(
                 renderer.as_mut(),

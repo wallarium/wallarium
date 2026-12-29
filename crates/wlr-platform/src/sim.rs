@@ -25,9 +25,9 @@ use crate::{
     StopReason, SurfaceSize,
     bench::{Counter, count},
     platform::{
-        AttemptCompletion, LoopWait, admit_receipt_wake, admit_submission_request, apply_rate,
-        attempt_due, complete_attempt, finish_presenter, forget_presenter_wake, loop_wait,
-        physical_size, prepare_attempt, presenter, validate_options, wake_loop_on_control,
+        AttemptCompletion, LoopWait, admit_receipt_wake, apply_rate, attempt_due, complete_attempt,
+        finish_presenter, forget_presenter_wake, loop_wait, physical_size, prepare_attempt,
+        presenter, validate_options, wake_loop_on_control,
     },
     retire_presenter,
     schedule::{Backend, Schedule},
@@ -582,7 +582,6 @@ where
                 renderer_ref
                     .update(elapsed)
                     .map_err(|error| presenter("update", error))?;
-                admit_submission_request(renderer_ref, &mut schedule, false);
                 prepare_attempt(
                     Some(&mut *renderer_ref),
                     &mut schedule,

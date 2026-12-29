@@ -584,11 +584,11 @@ fn member_stop_during_media_discovery_keeps_peer_alive() {
     }
     group.send_command(&json!({"command":"status"})).unwrap();
     handle_event(group, "status"); // The wire applied Activate before replying.
-    assert_eq!(member.update(1).1.unwrap().context.confirmation, 0);
+    assert_eq!(member.update(1).unwrap().context.confirmation, 0);
     handle_event(group, "shared-member");
     group.send_command(&json!({"command":"status"})).unwrap();
     handle_event(group, "status"); // The wire applied Confirm before replying.
-    assert!(member.update(1).1.is_none());
+    assert!(member.update(1).is_none());
     control.shared_presented(1);
     handle_event(group, "shared-member");
     handle_event(group, "audio-permitted");
@@ -719,8 +719,7 @@ fn shared_static_text_change_before_confirm_commits_each_output_once() {
     });
 
     let frame_a = members.each_mut().map(|member| {
-        let (_, sent) = member.update(1);
-        let sent = sent.expect("frame A presented");
+        let sent = member.update(1).expect("frame A presented");
         assert_eq!(sent.context.confirmation, 0);
         sent
     });
@@ -739,15 +738,10 @@ fn shared_static_text_change_before_confirm_commits_each_output_once() {
 
     // Hold both Confirm commands on the wire through the next text publication.
     let frame_b = members.each_mut().map(|member| {
-        let (repaint, sent) = member.update(2);
-        assert!(
-            !repaint,
-            "the changed text schedules B through source demand"
-        );
-        let sent = sent.expect("frame B presented before Confirm");
+        let sent = member.update(2).expect("frame B presented before Confirm");
         assert_eq!(
             member.update(2),
-            (false, None),
+            None,
             "the static output is idle with B on screen"
         );
         sent
@@ -776,11 +770,7 @@ fn shared_static_text_change_before_confirm_commits_each_output_once() {
         assert_ne!(frame.lane.demand, frame_a[index].lane.demand);
         assert_ne!(frame.lane.publication, frame_a[index].lane.publication);
         assert_eq!(control.snapshot(index).unwrap().sent, Some(frame));
-        let (repaint, sent) = member.update(2);
-        let sent = sent.expect("Confirm alone makes the static frame pending");
-        assert!(repaint, "Confirm grants a submission for output {index}");
-        assert_eq!(sent.lane, frame.lane, "same demand and publication");
-        assert_eq!(sent.context.confirmation, 1);
+        assert_eq!(member.update(2), None, "B itself answers for {index}");
     }
     forward_events(&mut fixture.runtime.peer);
     for (member, deadline) in fixture.server().group_candidates["desk"]
@@ -799,7 +789,7 @@ fn shared_static_text_change_before_confirm_commits_each_output_once() {
     assert_eq!(candidate.candidate_phase, Some(CandidatePhase::RetiringOld));
     for member in &candidate.members {
         assert!(member.actual_confirmed);
-        assert_eq!(member.historical_presents, 2, "A and confirmed B");
+        assert_eq!(member.historical_presents, 1, "only A was told of");
         assert_eq!(member.deadline, None);
     }
     fixture.retire_running();
@@ -811,7 +801,7 @@ fn shared_static_text_change_before_confirm_commits_each_output_once() {
 
     for (member, confirm) in members.iter_mut().zip(confirms) {
         control.command(confirm).unwrap();
-        assert_eq!(member.update(2), (false, None), "duplicate Confirm is idle");
+        assert_eq!(member.update(2), None, "duplicate Confirm is idle");
     }
     assert!(
         received.try_recv().is_err(),
@@ -831,7 +821,7 @@ fn shared_static_text_change_before_confirm_commits_each_output_once() {
             !member.stop_requested && member.deadline.is_none(),
             "{output}"
         );
-        assert_eq!(member.historical_presents, 2, "{output}");
+        assert_eq!(member.historical_presents, 1, "{output}");
         assert_eq!(server.desired[output].project, project);
         let state = &server.state.outputs[output];
         assert!(state.running && state.last_failure.is_none(), "{output}");
@@ -1960,26 +1950,22 @@ fn shared_runtime_owned_group_sends_restore_nonblocking_after_success_and_broken
 }
 
 #[test]
-fn shared_static_confirm_ack_uses_one_native_fact_and_refuses_stale_frame_identity() {
+fn shared_static_confirm_ack_uses_one_native_fact_and_refuses_a_stale_context() {
     use std::cell::Cell;
     // Synthetic native input drives the actual worker/control/codec/manager
     // paths. This CPU control is not evidence that a compositor presented.
     for (case, expected) in [
-        ("static", PresentConfirmation::Acknowledged),
-        // The old native fact cannot certify the newer content or surface.
-        // A repaint coalesces with any frame already pending on that lane.
-        ("new-demand", PresentConfirmation::Repaint),
-        ("new-publication", PresentConfirmation::Repaint),
-        ("new-lifetime", PresentConfirmation::Repaint),
-        ("new-generation", PresentConfirmation::Repaint),
+        ("static", true),
+        // A later frame replaced the content, not the picture's place.
+        ("new-publication", true),
         // A stopped or withdrawing output has no live presentation gate.
-        ("withdrawal", PresentConfirmation::Idle),
-        ("retired", PresentConfirmation::Idle),
+        ("withdrawal", false),
+        ("retired", false),
         // Stop on the manager side arrives after the worker queues its ACK.
-        ("late-stop", PresentConfirmation::Acknowledged),
+        ("late-stop", true),
         // Confirm did not open the live visual context.
-        ("rebound", PresentConfirmation::Idle),
-        ("stale-command", PresentConfirmation::Idle),
+        ("rebound", false),
+        ("stale-command", false),
     ] {
         let mut fixture = RuntimeFixture::new();
         fixture.bind_and_prepare(0);
@@ -2089,16 +2075,10 @@ fn shared_static_confirm_ack_uses_one_native_fact_and_refuses_stale_frame_identi
                 )
                 .unwrap();
         }
-        let identity = match case {
-            "new-demand" => (lane.lifetime, lane.generation, lane.demand + 1),
-            "new-lifetime" => (lane.lifetime + 1, lane.generation, lane.demand),
-            "new-generation" => (lane.lifetime, lane.generation + 1, lane.demand),
-            _ => (lane.lifetime, lane.generation, lane.demand),
-        };
         while received.try_recv().is_ok() {}
         let source_confirmation = Cell::new(0);
         let result = control
-            .confirm_presented(0, identity, |value| {
+            .confirm_presented(0, |value| {
                 assert!(
                     received.try_recv().is_err(),
                     "source confirmation must precede visible ACK/permit-audio"
@@ -2107,16 +2087,7 @@ fn shared_static_confirm_ack_uses_one_native_fact_and_refuses_stale_frame_identi
             })
             .unwrap();
         assert_eq!(result, expected, "{case}");
-        if expected == PresentConfirmation::Repaint {
-            assert_eq!(
-                control
-                    .confirm_presented(0, identity, |_| panic!("{case}: duplicate confirmation"))
-                    .unwrap(),
-                PresentConfirmation::Idle,
-                "{case}: one repaint per confirmed context"
-            );
-        }
-        if expected != PresentConfirmation::Acknowledged {
+        if !expected {
             assert_eq!(
                 source_confirmation.get(),
                 0,
@@ -2127,15 +2098,6 @@ fn shared_static_confirm_ack_uses_one_native_fact_and_refuses_stale_frame_identi
                 "{case} must not publish an ACK"
             );
             assert!(!fixture.group.as_ref().unwrap().members[0].actual_confirmed);
-            if case == "new-publication" {
-                fixture.present(0, 1).unwrap();
-                let member = &fixture.group.as_ref().unwrap().members[0];
-                assert!(
-                    member.actual_confirmed,
-                    "continuous/new publication retains genuine confirmation-1 path"
-                );
-                assert_eq!(member.historical_presents, 2);
-            }
             continue;
         }
         assert_eq!(source_confirmation.get(), 1);
@@ -2176,11 +2138,10 @@ fn shared_static_confirm_ack_uses_one_native_fact_and_refuses_stale_frame_identi
             "original frozen native fact is unchanged"
         );
         assert!(group.members[0].actual_confirmed);
-        assert_eq!(
-            control
-                .confirm_presented(0, identity, |_| panic!("duplicate confirmation"))
-                .unwrap(),
-            PresentConfirmation::Idle
+        assert!(
+            !control
+                .confirm_presented(0, |_| panic!("duplicate confirmation"))
+                .unwrap()
         );
         fixture.advance().unwrap();
         let _confirm_command = receive(&mut fixture.peer, 4096).unwrap();

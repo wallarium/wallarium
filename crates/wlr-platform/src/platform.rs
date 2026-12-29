@@ -615,18 +615,15 @@ pub trait Presenter {
     /// Reports runnable content or an explicit repaint invalidation without consuming it.
     /// A clean presenter continues to receive update/service callbacks. Returning
     /// false suppresses acquisition and frame callbacks, not source work.
+    ///
+    /// A pending frame waits for the compositor's permission: an earlier frame of
+    /// this surface leaves the native present blocked until the compositor asks for
+    /// the next one, which with the monitor off is never (decision
+    /// `platform/present-only-with-permission`). Nothing may depend on that frame.
     fn frame_pending(&self) -> bool {
         true
     }
 
-    /// Consumes one application-authorized request for a fresh submission.
-    ///
-    /// Called only after a successful update while the surface and presentation gate
-    /// are open. A request grants frame permission without bypassing FPS or retry
-    /// deadlines; it does not report a submission or compositor display feedback.
-    fn take_submission_request(&mut self) -> bool {
-        false
-    }
     /// Delivers bounded surface-local input before source update, on this thread.
     /// Geometry is delivered independently of presentation permission.
     ///
@@ -636,6 +633,9 @@ pub trait Presenter {
         Ok(())
     }
     /// Presents one frame at monotonic elapsed time since the run started.
+    ///
+    /// Called only when the compositor asked for a frame of this surface, or for
+    /// the first one after [`Self::resize`] or [`Self::replace_surface`].
     ///
     /// # Errors
     /// Returns an error on a rendering or unrecoverable surface failure.
@@ -774,18 +774,6 @@ pub trait Presenter {
     /// Returns source failures; the platform still runs fallible shutdown.
     fn update(&mut self, _elapsed: Duration) -> Result<(), Self::Error> {
         Ok(())
-    }
-}
-
-// A closed gate retains the presenter's request. Only permission is granted:
-// next_frame still enforces the existing maximum rate and acquisition backoff.
-pub(crate) fn admit_submission_request<R: Presenter>(
-    renderer: &mut R,
-    schedule: &mut Schedule,
-    closed: bool,
-) {
-    if !closed && renderer.presentation_allowed() && renderer.take_submission_request() {
-        schedule.permission = true;
     }
 }
 
@@ -1570,36 +1558,14 @@ mod tests {
         ));
     }
 
-    struct SubmissionPresenter {
-        allowed: bool,
-        request: bool,
-        confirm_on_update: bool,
-        consumed: usize,
-        frames: usize,
-        outcome: PresentOutcome,
-    }
+    struct SubmissionPresenter;
     impl Presenter for SubmissionPresenter {
         type Error = std::io::Error;
         fn resize(&mut self, _: SurfaceSize) -> Result<(), Self::Error> {
             Ok(())
         }
-        fn presentation_allowed(&self) -> bool {
-            self.allowed
-        }
-        fn take_submission_request(&mut self) -> bool {
-            let requested = std::mem::take(&mut self.request);
-            self.consumed += usize::from(requested);
-            requested
-        }
-        fn update(&mut self, _: Duration) -> Result<(), Self::Error> {
-            if std::mem::take(&mut self.confirm_on_update) {
-                self.request = true;
-            }
-            Ok(())
-        }
         fn present(&mut self, _: Duration) -> Result<PresentOutcome, Self::Error> {
-            self.frames += usize::from(self.outcome == PresentOutcome::Presented);
-            Ok(self.outcome)
+            Ok(PresentOutcome::Presented)
         }
     }
 
@@ -1611,14 +1577,7 @@ mod tests {
         let started = Instant::now() - work;
         let mut schedule = Schedule::new(started, 30, Backend::Timer);
         schedule.set_pacing(crate::schedule::pacing(30, FpsMode::Cap, None, None));
-        let mut renderer = SubmissionPresenter {
-            allowed: true,
-            request: false,
-            confirm_on_update: false,
-            consumed: 0,
-            frames: 0,
-            outcome: PresentOutcome::Presented,
-        };
+        let mut renderer = SubmissionPresenter;
 
         assert_eq!(schedule.commit_deadline(), None);
         prepare_attempt(Some(&mut renderer), &mut schedule, false);
@@ -1692,83 +1651,6 @@ mod tests {
         }
         for pair in commits[10..].windows(2) {
             assert_eq!(pair[1] - pair[0], period * 3);
-        }
-    }
-
-    #[test]
-    fn one_shot_submission_survives_closed_gate_without_callback_or_rate_bypass() {
-        for fps in [20, 240] {
-            let started = Instant::now();
-            let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
-            let mut schedule = Schedule::new(started, fps, Backend::Feedback);
-            let mut renderer = SubmissionPresenter {
-                allowed: true,
-                request: false,
-                confirm_on_update: false,
-                consumed: 0,
-                frames: 0,
-                outcome: PresentOutcome::Presented,
-            };
-            assert!(schedule.ready(started));
-            let outcome = renderer.present(Duration::ZERO).unwrap();
-            schedule.completed(started, started, outcome);
-            // No compositor callback follows this first submission.
-            admit_submission_request(&mut renderer, &mut schedule, false);
-            assert!(!schedule.ready(started + Duration::from_secs(1)));
-
-            renderer.allowed = false;
-            renderer.confirm_on_update = true;
-            renderer.update(Duration::from_millis(1)).unwrap();
-            admit_submission_request(&mut renderer, &mut schedule, false);
-            assert!(
-                renderer.request,
-                "closed presentation gate retains confirmation"
-            );
-            assert_eq!(renderer.consumed, 0);
-            renderer.allowed = true;
-            admit_submission_request(&mut renderer, &mut schedule, true);
-            assert!(
-                renderer.request,
-                "closed surface must not consume confirmation"
-            );
-            assert_eq!(renderer.frames, 1, "a request is not a presentation");
-
-            admit_submission_request(&mut renderer, &mut schedule, false);
-            assert_eq!(renderer.consumed, 1);
-            assert!(!renderer.request);
-            assert!(!schedule.ready(started + interval - Duration::from_nanos(1)));
-            assert!(schedule.ready(started + interval));
-            // Repeated confirmations coalesce into the same permission, never a queue.
-            renderer.confirm_on_update = true;
-            renderer.update(interval).unwrap();
-            admit_submission_request(&mut renderer, &mut schedule, false);
-            assert_eq!(schedule.next_frame, started + interval);
-            let outcome = renderer.present(interval).unwrap();
-            schedule.completed(started + interval, started + interval, outcome);
-            admit_submission_request(&mut renderer, &mut schedule, false);
-            assert!(!schedule.ready(started + Duration::from_secs(2)));
-            assert_eq!(renderer.frames, 2, "one fresh submission, no queued burst");
-
-            renderer.confirm_on_update = true;
-            renderer.update(interval * 2).unwrap();
-            admit_submission_request(&mut renderer, &mut schedule, false);
-            renderer.outcome = PresentOutcome::Skipped;
-            let attempt = started + interval * 2;
-            assert!(schedule.ready(attempt));
-            let outcome = renderer.present(interval * 2).unwrap();
-            let completed = attempt + Duration::from_millis(7);
-            assert!(!schedule.completed(attempt, completed, outcome));
-            let retry = completed + interval.max(Duration::from_millis(16));
-            renderer.confirm_on_update = true;
-            renderer.update(interval * 2).unwrap();
-            admit_submission_request(&mut renderer, &mut schedule, false);
-            assert_eq!(
-                schedule.next_frame, retry,
-                "request retains Skipped backoff"
-            );
-            assert!(!schedule.ready(retry - Duration::from_nanos(1)));
-            assert!(schedule.ready(retry));
-            assert_eq!(renderer.frames, 2, "Skipped did not submit a frame");
         }
     }
 

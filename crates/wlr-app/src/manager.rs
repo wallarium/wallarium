@@ -2392,16 +2392,42 @@ impl WorkerControl {
             .transition
             .lock()
             .expect("worker transition lock poisoned");
-        if !self.0.transaction().prepared.load(Ordering::Acquire)
-            || !self.0.commit_policy.lock().allowed
-            || submitted != self.0.transaction().submission()
-        {
+        if submitted != self.0.transaction().submission() || !self.takes_present() {
             return Ok(false);
         }
-        if !self.0.transaction().presented.swap(true, Ordering::AcqRel) {
-            self.emit(json!({"event":"first-present-submitted",
-                "sequence":submitted.0,"confirmation":submitted.1}))?;
+        self.report_present()?;
+        Ok(true)
+    }
+
+    /// The surface still holds a frame of this process: it answers a
+    /// confirmation or a source prepared again as a new frame would. Returns
+    /// whether the current submission identity was reported by it.
+    pub(crate) fn picture_stands(&self) -> Result<bool> {
+        let _transition = self
+            .0
+            .transition
+            .lock()
+            .expect("worker transition lock poisoned");
+        if !self.takes_present() {
+            return Ok(false);
         }
+        self.report_present()
+    }
+
+    /// The manager lets the current submission identity show.
+    fn takes_present(&self) -> bool {
+        self.0.transaction().prepared.load(Ordering::Acquire) && self.0.commit_policy.lock().allowed
+    }
+
+    /// Reports the first present of the current submission identity, once.
+    fn report_present(&self) -> Result<bool> {
+        let transaction = self.0.transaction();
+        if transaction.presented.swap(true, Ordering::AcqRel) {
+            return Ok(false);
+        }
+        let (sequence, confirmation) = transaction.submission();
+        self.emit(json!({"event":"first-present-submitted",
+            "sequence":sequence,"confirmation":confirmation}))?;
         Ok(true)
     }
 
@@ -2773,6 +2799,8 @@ impl WorkerControl {
                         .transaction()
                         .presented
                         .store(false, Ordering::Release);
+                    // The display answers, and it may have nothing else to wake for.
+                    self.wake_presentation();
                 }
             }
             "permit-audio" => {

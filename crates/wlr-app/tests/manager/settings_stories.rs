@@ -904,6 +904,51 @@ fn a_failed_change_leaves_the_choice_before_it() {
     }
 }
 
+/// The old wallpaper is off the screen when the process of the chosen one is killed,
+/// and its cleanup is not confirmed, so nothing tries it again. The old one comes
+/// back, and nothing says that the chosen one shows: not the file, not the status.
+#[test]
+fn a_choice_killed_after_the_handoff_is_undone() {
+    let mut story = Story::new(|world| file(&place(&world.good[0]), &place(&world.good[0])));
+    let (first, second) = (place(&story.world.good[0]), place(&story.world.good[1]));
+    story.change(choice(&["B"], "none"));
+    story.run(50);
+    story.change(choice(&["A"], &second));
+    let candidate = |story: &mut Story, stage| {
+        let reached = (0..400).find_map(|_| {
+            story.run(1);
+            let candidate = story.world.fixture.server.candidates.get("A")?;
+            (candidate.stage == stage).then(|| candidate.owned.id())
+        });
+        reached.unwrap_or_else(|| panic!("never {stage:?}"))
+    };
+    let pid = candidate(&mut story, Stage::RetiringOld);
+    story.world.processes.get_mut(&pid).unwrap().silent = usize::MAX;
+    assert_eq!(candidate(&mut story, Stage::Confirming), pid);
+    // It hangs up, and its end is seen only later: until then one more try is due.
+    story.world.deaf.insert(pid);
+    let process = story.world.processes.get_mut(&pid).unwrap();
+    process.peer = UnixStream::pair().unwrap().0;
+    process.hung_up = true;
+    story.run(50);
+    assert!(story.world.server().retry_armed("A"));
+    story.world.end(pid, rustix::process::Signal::KILL);
+    story.run(900);
+
+    assert!(story.shows("A", &first), "{:?}", story.world.shows("A"));
+    assert_eq!(story.in_file("A").0, first);
+    let status = story.world.server().wire_status(&mut Default::default());
+    let output = status.outputs.iter().find(|output| output.name == "A");
+    let output = output.expect("the monitor is known");
+    assert_eq!(output.stage, wlr_control::protocol::Stage::Active);
+    assert_eq!(output.wallpaper.as_deref(), Some(&*first));
+    let rejected = output
+        .last_rejected
+        .as_ref()
+        .expect("the choice is refused");
+    assert_eq!(rejected.project, second);
+}
+
 /// Each monitor of an undone change says so, also where a rate has followed at once,
 /// and until the next choice.
 #[test]

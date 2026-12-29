@@ -199,7 +199,6 @@ mod sim {
         pub(super) control: WorkerControl,
         pub(super) display: Arc<SimDisplay>,
         pub(super) retired: Arc<AtomicUsize>,
-        pub(super) requested: Option<(u64, u64)>,
     }
 
     impl Presenter for Output {
@@ -217,10 +216,6 @@ mod sim {
         }
         fn presentation_allowed(&self) -> bool {
             self.control.presentation_allowed()
-        }
-        fn take_submission_request(&mut self) -> bool {
-            let identity = self.control.submission_identity();
-            self.requested.replace(identity) != Some(identity)
         }
         fn present(&mut self, _: Duration) -> Result<PresentOutcome, Self::Error> {
             let identity = self.control.submission_identity();
@@ -319,7 +314,6 @@ fn a_parked_process_sleeps_and_shows_the_new_request_through_the_ordinary_path()
                     control: control.clone(),
                     display: Arc::clone(&display),
                     retired: Arc::clone(&retired),
-                    requested: None,
                 })
             };
             let result = wlr_platform::sim::run(options, Arc::clone(&display), factory);

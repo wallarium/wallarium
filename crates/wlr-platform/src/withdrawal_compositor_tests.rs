@@ -1,4 +1,5 @@
-//! The whole loop against a compositor that answers a withdrawal as KWin does.
+//! The whole loop against a compositor that answers a withdrawal as KWin does, and
+//! against one whose monitor is off: it takes every commit and asks for no frame.
 use super::*;
 use crate::fake_compositor::{Compositor, Display, string};
 use std::process::Command;
@@ -55,23 +56,42 @@ impl Presenter for GivesWay {
     }
 }
 
-fn client() {
-    let stop = StopToken::default();
-    let options = RunOptions {
+/// Always has another frame to show.
+struct Moving {
+    size: PhysicalSize,
+}
+impl Presenter for Moving {
+    type Error = std::io::Error;
+    fn resize(&mut self, size: SurfaceSize) -> Result<(), Self::Error> {
+        self.size = size.physical;
+        Ok(())
+    }
+    fn present(&mut self, _: Duration) -> Result<PresentOutcome, Self::Error> {
+        println!("frame {}x{}", self.size.width, self.size.height);
+        Ok(PresentOutcome::Presented)
+    }
+}
+
+fn options(stop: &StopToken, duration: Duration) -> RunOptions {
+    RunOptions {
         pointer_policy: PointerPolicy::default(),
         mode: OutputMode::Preview {
             width: 1280,
             height: 720,
         },
-        duration: Some(Duration::from_secs(5)),
+        duration: Some(duration),
         max_fps: 30,
         fps_mode: FpsMode::default(),
         stop: stop.clone(),
         hold: SurfaceHold::default(),
         compositor_ipc: None,
-    };
+    }
+}
+
+fn client() {
+    let stop = StopToken::default();
     let report = run_inner(
-        options,
+        options(&stop, Duration::from_secs(5)),
         |_, _| {
             Ok::<_, FactoryError<std::io::Error>>(GivesWay {
                 stop: stop.clone(),
@@ -100,9 +120,17 @@ fn scale(compositor: &mut Compositor, object: u32, scale120: u32) {
     compositor.event(object, 0, &scale120.to_ne_bytes());
 }
 
-/// Serves the client until its surface has lost its buffer and it asks for an
-/// answer, which comes after `answers_after`.
-fn serve(compositor: &mut Compositor, answers_after: Duration) {
+/// What the compositor does once it has configured the surface.
+#[derive(Clone, Copy)]
+enum Then {
+    /// Serves the client until its surface has lost its buffer and it asks for
+    /// an answer, which comes after this time.
+    AnswersAfter(Duration),
+    /// Gives the surface another scale. No frame callback is ever answered.
+    Rescales,
+}
+
+fn serve(compositor: &mut Compositor, then: Then) {
     const DISPLAY: u32 = 1;
     compositor.advertise(&GLOBALS);
     let mut known = Objects::default();
@@ -112,8 +140,8 @@ fn serve(compositor: &mut Compositor, answers_after: Duration) {
         let word = |bytes: Option<&[u8; 4]>| bytes.map_or(0, |bytes| u32::from_ne_bytes(*bytes));
         let (first, id) = (word(arguments.first_chunk()), word(arguments.last_chunk()));
         if object == DISPLAY && opcode == 0 {
-            if withdrawn {
-                std::thread::sleep(answers_after);
+            if withdrawn && let Then::AnswersAfter(time) = then {
+                std::thread::sleep(time);
             }
             compositor.done(id);
             if withdrawn {
@@ -147,6 +175,11 @@ fn serve(compositor: &mut Compositor, answers_after: Duration) {
             compositor.event(known.toplevel, 0, &[0; 12]);
             scale(compositor, known.scale, 180);
             compositor.event(known.xdg_surface, 0, &1_u32.to_ne_bytes());
+            if matches!(then, Then::Rescales) {
+                std::thread::sleep(Duration::from_millis(500));
+                scale(compositor, known.scale, 240);
+                return;
+            }
         }
     }
 }
@@ -174,6 +207,41 @@ fn withdraws(test: &str, answers_after: Duration) {
     if std::env::var_os(PROBE).is_some() {
         return client();
     }
+    let text = run_client(test, Then::AnswersAfter(answers_after));
+    assert!(text.contains("withdrawn"), "{text}");
+}
+
+/// With the monitor off the compositor asks for no frame, and a second present
+/// would wait for it inside the driver. New images have none before them.
+#[test]
+fn a_monitor_that_is_off_gets_one_frame_for_each_configuration() {
+    let test = "a_monitor_that_is_off_gets_one_frame_for_each_configuration";
+    if std::env::var_os(PROBE).is_some() {
+        let report = run_inner(
+            options(&StopToken::default(), Duration::from_secs(2)),
+            |_, size| {
+                Ok::<_, FactoryError<std::io::Error>>(Moving {
+                    size: size.physical,
+                })
+            },
+            None,
+        )
+        .expect("a clean end");
+        assert_eq!(report.reason, StopReason::Deadline);
+        return;
+    }
+    let text = run_client(test, Then::Rescales);
+    let frames: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains("frame "))
+        .collect();
+    assert_eq!(frames.len(), 2, "{text}");
+    assert!(frames[0].ends_with("frame 1920x1080"), "{text}");
+    assert!(frames[1].ends_with("frame 2560x1440"), "{text}");
+}
+
+/// What the client of `test` printed until its clean end.
+fn run_client(test: &str, then: Then) -> String {
     let display = Display::new("withdrawal");
     let child = Command::new(std::env::current_exe().expect("this test"))
         .args(["--exact", &format!("{TESTS}{test}"), "--nocapture"])
@@ -185,12 +253,13 @@ fn withdraws(test: &str, answers_after: Duration) {
         .spawn()
         .expect("the client");
     let mut compositor = display.accept();
-    serve(&mut compositor, answers_after);
+    serve(&mut compositor, then);
     let output = child.wait_with_output().expect("the client ends");
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(
-        output.status.success() && text.contains("withdrawn"),
+        output.status.success(),
         "{text}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    text
 }

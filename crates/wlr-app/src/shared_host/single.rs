@@ -19,7 +19,6 @@ use crate::{
         CommitPolicy, WorkerControl,
         group_control::{ExpectedGroup, LaneSample, MemberEvent, Message, PresentStep, SentFrame},
     },
-    manager_runtime::group_runtime::PresentConfirmation,
     output_sink::Backend,
 };
 use anyhow::{Result, anyhow};
@@ -66,7 +65,6 @@ struct SingleState {
     bound: Option<wlr_platform::VisualBinding>,
     /// Source identity the current configure sequence was prepared for.
     source: Option<Option<u64>>,
-    request: worker::SubmissionRequest,
 }
 
 impl SingleControl {
@@ -110,10 +108,6 @@ impl SingleControl {
             self.geometry_changed(None)?;
         }
         Ok(())
-    }
-
-    fn take_submission_request(&self) -> bool {
-        self.state().request.take(Some(&self.control))
     }
 
     fn fenced(
@@ -265,16 +259,6 @@ impl OutputControl {
         }
     }
 
-    /// A new submission identity asks for one frame (activation, a new
-    /// confirmation), once per identity for an independent worker. Group
-    /// confirmation requests go through [`Self::confirm_presented`].
-    pub(crate) fn take_submission_request(&self) -> bool {
-        match self {
-            Self::Group { .. } => false,
-            Self::Single(single) => single.take_submission_request(),
-        }
-    }
-
     /// A pending visual withdrawal request of this output.
     pub(crate) fn take_withdrawal(&self) -> Option<wlr_platform::VisualWithdrawalRequest> {
         match self {
@@ -395,20 +379,15 @@ impl OutputControl {
         Ok(true)
     }
 
-    /// Confirms the current sent frame `(lifetime, generation, demand)` once
-    /// the manager confirmed it; `confirm_source` hears the confirmation. An
-    /// independent worker has no such message: its manager confirms by a new
-    /// submission identity ([`Self::take_submission_request`]).
-    pub(crate) fn confirm_presented(
-        &self,
-        identity: (u64, u64, u64),
-        confirm_source: impl FnOnce(u64),
-    ) -> Result<PresentConfirmation> {
+    /// The surface holds a picture of this process: reports it for the
+    /// submission identity the manager asked about, once. A group member names
+    /// its first frame and `confirm_source` hears the confirmation; an
+    /// independent worker reports the present of the new identity. Returns
+    /// whether something was reported.
+    pub(crate) fn confirm_presented(&self, confirm_source: impl FnOnce(u64)) -> Result<bool> {
         match self {
-            Self::Group { control, index } => {
-                control.confirm_presented(*index, identity, confirm_source)
-            }
-            Self::Single(_) => Ok(PresentConfirmation::Idle),
+            Self::Group { control, index } => control.confirm_presented(*index, confirm_source),
+            Self::Single(single) => single.control.picture_stands(),
         }
     }
 }
@@ -473,35 +452,6 @@ pub(super) mod worker {
         }
         *seen = Some(current);
         true
-    }
-
-    /// One scheduling request per managed submission identity. This is
-    /// never a submit ACK.
-    #[derive(Default)]
-    pub(crate) struct SubmissionRequest(Option<(u64, u64)>);
-
-    impl SubmissionRequest {
-        /// Platform consumes this only after update, with a live surface and
-        /// open gate; it preserves the native present -> confirmation ->
-        /// audio-permission fence. A stopping worker asks for nothing.
-        pub(crate) fn take(&mut self, control: Option<&WorkerControl>) -> bool {
-            self.take_identity(
-                control
-                    .filter(|control| !control.stop_token().is_stopped())
-                    .map(WorkerControl::submission_identity),
-            )
-        }
-
-        pub(super) fn take_identity(&mut self, identity: Option<(u64, u64)>) -> bool {
-            let Some(identity) = identity else {
-                return false;
-            };
-            if self.0 == Some(identity) {
-                return false;
-            }
-            self.0 = Some(identity);
-            true
-        }
     }
 }
 
@@ -729,19 +679,6 @@ mod audio_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn submission_request_deduplicates_confirmation_and_rearms_new_geometry() {
-        let mut request = worker::SubmissionRequest::default();
-        assert!(!request.take_identity(None));
-        assert!(request.take_identity(Some((1, 0))));
-        assert!(!request.take_identity(Some((1, 0))));
-        assert!(request.take_identity(Some((1, 1))));
-        assert!(!request.take_identity(Some((1, 1))));
-        assert!(request.take_identity(Some((2, 0))));
-        assert!(!request.take_identity(None));
-        assert!(!request.take_identity(Some((2, 0))));
-    }
 
     #[test]
     fn visual_fence_follows_the_platform_confirmation() {

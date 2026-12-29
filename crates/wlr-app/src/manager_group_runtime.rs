@@ -179,8 +179,6 @@ struct ControlledMember {
     reported: std::collections::VecDeque<FrameContext>,
     native_presented: Option<SentFrame>,
     confirmation_sent: Option<SentFrame>,
-    /// Confirmed context for which the output already received a repaint request.
-    confirmation_repaint: Option<FrameContext>,
     output_stop: wlr_platform::StopToken,
     cancel_unbound: bool,
     /// Presented-frame spacing last reported to the manager for this surface.
@@ -196,14 +194,6 @@ impl ControlledMember {
             state.allowed = allowed && !self.detached && self.expected.withdrawal.is_none();
         });
     }
-}
-
-/// Outcome of trying to acknowledge an already presented frame after Confirm.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PresentConfirmation {
-    Idle,
-    Acknowledged,
-    Repaint,
 }
 
 /// Arc operations under this lock never invoke a RawWaker vtable.
@@ -404,7 +394,6 @@ impl Control {
                     reported: std::collections::VecDeque::new(),
                     native_presented: None,
                     confirmation_sent: None,
-                    confirmation_repaint: None,
                     output_stop: wlr_platform::StopToken::default(),
                     cancel_unbound: false,
                     interval: None,
@@ -1063,24 +1052,24 @@ impl Control {
         }
         Ok(())
     }
-    /// Called only by the source driver under this output's live Desired guard.
-    /// The callback publishes source audio confirmation before the ACK can let
-    /// the manager return permit-audio. It must not render or acquire resources.
-    /// A superseded first present asks for one frame in the confirmed context.
+    /// Called only by the member whose surface holds a picture of this process.
+    /// It names the frame the manager was told of; later ones only replaced its
+    /// content. The callback publishes source audio confirmation before the ACK can
+    /// let the manager return permit-audio. It must not render or acquire resources.
+    /// Returns whether the picture was confirmed now.
     pub(crate) fn confirm_presented(
         &self,
         index: usize,
-        identity: (u64, u64, u64),
         confirm_source: impl FnOnce(u64),
-    ) -> Result<PresentConfirmation> {
+    ) -> Result<bool> {
         let mut member = self.members[index]
             .lock()
             .map_err(|_| anyhow::anyhow!("group member control poisoned"))?;
         let Some(sent) = member.native_presented else {
-            return Ok(PresentConfirmation::Idle);
+            return Ok(false);
         };
         let Some(current) = member.expected.current else {
-            return Ok(PresentConfirmation::Idle);
+            return Ok(false);
         };
         if self.stop.is_stopped()
             || member.detached
@@ -1098,17 +1087,7 @@ impl Control {
                     ..sent.context
                 })
         {
-            return Ok(PresentConfirmation::Idle);
-        }
-        if member.expected.sent != Some(sent)
-            || member.expected.current_lane != Some(sent.lane)
-            || (sent.lane.lifetime, sent.lane.generation, sent.lane.demand) != identity
-        {
-            if member.confirmation_repaint == Some(current) {
-                return Ok(PresentConfirmation::Idle);
-            }
-            member.confirmation_repaint = Some(current);
-            return Ok(PresentConfirmation::Repaint);
+            return Ok(false);
         }
         let message = Message::Member {
             address: member.expected.address.clone(),
@@ -1117,11 +1096,17 @@ impl Control {
                 confirmation: 1,
             },
         };
-        ExpectedGroup::new(self.group, &[member.expected.clone()])?.validate(&message)?;
+        // The manager judges by the frame it was told of.
+        let told = ExpectedMember {
+            sent: Some(sent),
+            current_lane: Some(sent.lane),
+            ..member.expected.clone()
+        };
+        ExpectedGroup::new(self.group, &[told])?.validate(&message)?;
         confirm_source(1);
         self.send(message)?;
         member.confirmation_sent = Some(sent);
-        Ok(PresentConfirmation::Acknowledged)
+        Ok(true)
     }
     pub(crate) fn request_detach(
         &self,

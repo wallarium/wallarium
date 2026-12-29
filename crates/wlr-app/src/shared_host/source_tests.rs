@@ -1822,7 +1822,6 @@ mod gpu {
         .expect("attach offscreen output");
         presenter.update(Duration::ZERO).expect("prepare scene");
         assert!(presenter.frame_pending(), "first static frame is pending");
-        presenter.take_submission_request();
         (presenter, display)
     }
 
@@ -2217,7 +2216,6 @@ mod gpu {
                 )
                 .expect("activate the prepared output");
             assert!(presenter.presentation_allowed());
-            presenter.take_submission_request();
             set_policy(&control, 1, false, old_cap);
             // The platform reads the cap it paces with before supplying the deadline.
             assert_eq!(presenter.presentation_cap(), old_cap);
@@ -2260,7 +2258,6 @@ mod gpu {
                     presenter.update(Duration::ZERO).expect("observe resume");
                 }
                 assert!(presenter.presentation_allowed());
-                assert!(presenter.take_submission_request());
                 assert!(presenter.frame_pending(), "pending until native present");
             }
             presenter.shutdown().expect("detach offscreen output");
@@ -2551,7 +2548,6 @@ void main() {
             );
             for (index, (output, _)) in outputs.iter_mut().enumerate() {
                 output.update(Duration::ZERO).unwrap();
-                output.take_submission_request();
                 let interval = Duration::from_secs(1) / caps[index];
                 if output.frame_pending() && last[index].elapsed() >= interval {
                     last[index] = Instant::now();
@@ -3188,7 +3184,6 @@ void main() {
                     core.service.restart(Instant::now());
                 }
                 presenter.update(time).expect("update single output");
-                presenter.take_submission_request();
                 assert!(
                     presenter.presentation_allowed(),
                     "{} at {millis} ms",

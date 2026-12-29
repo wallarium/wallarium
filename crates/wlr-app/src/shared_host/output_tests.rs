@@ -417,8 +417,6 @@ fn unmanaged_member_has_no_fence_and_repaints_once_per_geometry() {
     member.observe_policy();
     assert!(member.presentation_allowed());
     assert!(member.frame_pending(), "initial content is pending");
-    assert!(member.take_repaint());
-    assert!(!member.take_repaint(), "one-shot request");
     let frame = lane(&member, 1);
     assert_eq!(member.freeze(frame), Some(None));
     presented(&mut member, frame, true, None).expect("ack");
@@ -428,7 +426,7 @@ fn unmanaged_member_has_no_fence_and_repaints_once_per_geometry() {
     member.continuous = false;
     member.resized().expect("resize");
     assert_eq!(member.generation, 2);
-    assert!(member.frame_pending() && member.take_repaint());
+    assert!(member.frame_pending());
     let request = wlr_platform::VisualWithdrawalRequest {
         sequence: 1,
         expected: binding(),
@@ -783,21 +781,16 @@ impl StaticGroupMember {
     }
 
     /// Runs the member's update and presents only if the platform would have a frame.
-    pub(crate) fn update(&mut self, revision: u64) -> (bool, Option<SentFrame>) {
+    pub(crate) fn update(&mut self, revision: u64) -> Option<SentFrame> {
         let member = &mut self.0;
         // A changed revision represents a new demand and its publication.
         member.demand = revision;
         member.observe_policy();
         member.confirm().expect("member update");
-        if !member.presentation_allowed() {
-            return (false, None);
-        }
-        let repaint = member.take_repaint();
-        let sent = member.frame_pending().then(|| SentFrame {
+        (member.presentation_allowed() && member.frame_pending()).then(|| SentFrame {
             lane: lane(member, revision),
             context: present(member, revision),
-        });
-        (repaint, sent)
+        })
     }
 }
 
@@ -845,7 +838,7 @@ fn an_activated_member_reports_each_step_to_its_first_frame_once() {
 }
 
 #[test]
-fn superseded_first_present_requests_one_frame_to_confirm_static_text() {
+fn a_newer_frame_of_the_same_surface_confirms_static_text() {
     use crate::scene_script_live::tests::{Project, load_live, step};
 
     let script = "export function update(v){ return engine.runtime < 2 ? 'A' : 'B'; }";
@@ -855,7 +848,7 @@ fn superseded_first_present_requests_one_frame_to_confirm_static_text() {
     let (_, mut live) = load_live(&project);
     let (mut member, control, events) = active_member();
     assert_eq!(kinds(&events), ["visual-state", "prepared"]);
-    assert!(member.presentation_allowed() && member.take_repaint());
+    assert!(member.presentation_allowed());
 
     for revision in [1, 2] {
         step(&mut live, revision as f64);
@@ -876,37 +869,31 @@ fn superseded_first_present_requests_one_frame_to_confirm_static_text() {
         confirmation: 1,
     };
     command(&control, confirm);
-    assert!(!member.confirm().expect("A cannot be acknowledged after B"));
-    assert!(
-        member.frame_pending(),
-        "Confirm makes the current frame pending"
-    );
-    assert!(
-        member.take_repaint(),
-        "Confirm grants a submission without new content"
-    );
+    assert!(member.confirm().expect("B stands on the surface"));
+    assert!(!member.frame_pending(), "the picture needs no other frame");
+    assert_eq!(kinds(&events), ["confirmed-present"]);
     command(&control, confirm);
-    assert!(!member.confirm().expect("waiting for the confirmed present"));
-    assert!(
-        !member.take_repaint(),
-        "repeated Confirm does not rearm the request"
-    );
-    assert!(
-        member.frame_pending(),
-        "pending until the native present succeeds"
-    );
-    assert_eq!(present(&mut member, 2).confirmation, 1);
-    assert_eq!(
-        kinds(&events),
-        ["first-present"],
-        "B was reported in the confirmed context"
-    );
-    assert!(
-        !member
-            .confirm()
-            .expect("already presented the confirmed frame")
-    );
-    assert!(!member.frame_pending() && !member.take_repaint());
+    assert!(!member.confirm().expect("a repeated Confirm is idle"));
+    assert!(kinds(&events).is_empty() && !member.frame_pending());
+}
+
+/// Nothing stands on a surface configured since: only a frame of the new
+/// generation answers the manager.
+#[test]
+fn a_new_surface_generation_is_confirmed_by_its_own_frame() {
+    let (mut member, control, events) = active_member();
+    present(&mut member, 1);
+    let _ = kinds(&events);
+    member.resized().expect("new images");
+    command(&control, |current| MemberEvent::Confirm {
+        sequence: current.sequence,
+        confirmation: 1,
+    });
+    assert!(!member.confirm().expect("no picture yet"));
+    assert!(kinds(&events).is_empty());
+    assert!(member.frame_pending());
+    assert_eq!(present(&mut member, 1).confirmation, 1);
+    assert_eq!(kinds(&events), ["first-present"]);
 }
 
 #[test]
@@ -923,13 +910,11 @@ fn continuous_first_present_is_projected_once_per_context() {
         sequence: current.sequence,
         confirmation: 1,
     });
-    // A newer frame was already sent, so the old one is not confirmed; the
-    // first present of the confirmed context is the manager's confirmation.
-    assert!(!member.confirm().expect("newer frame sent"));
     for revision in 6..=8 {
         assert_eq!(present(&mut member, revision).confirmation, 1);
     }
     assert_eq!(kinds(&events), ["first-present"]);
+    assert!(!member.confirm().expect("the frame itself confirmed it"));
     let sent = control.snapshot(0).expect("member").sent.expect("sent");
     assert_eq!(sent.lane, lane(&member, 8), "every frame is frozen");
 }
@@ -968,7 +953,7 @@ fn withdrawal_fences_synchronously_and_only_the_receipt_stops_the_output() {
         wlr_platform::VisualFence::Fenced
     );
     assert_eq!(member.generation, 0);
-    assert!(!member.ready && !member.frame_pending() && !member.take_repaint());
+    assert!(!member.ready && !member.frame_pending());
     assert!(member.check_frame().is_err(), "no present after the fence");
     assert!(member.resized().is_err(), "no reconfigure after the fence");
     assert!(member.fence(request).is_err(), "fence is permanent");
@@ -1019,14 +1004,14 @@ fn desktop_pause_is_applied_from_member_policy() {
 #[test]
 fn resuming_a_static_member_requests_one_frame_of_the_same_content() {
     let (mut member, control, _events) = active_member();
-    assert!(member.take_repaint() && member.frame_pending());
+    assert!(member.frame_pending());
     present(&mut member, 1);
     command(&control, |current| MemberEvent::Confirm {
         sequence: current.sequence,
         confirmation: 1,
     });
     assert!(member.confirm().expect("existing present is confirmed"));
-    assert!(!member.frame_pending() && !member.take_repaint());
+    assert!(!member.frame_pending());
     let frame = lane(&member, 1);
 
     let policy = |revision, paused| {
@@ -1041,13 +1026,12 @@ fn resuming_a_static_member_requests_one_frame_of_the_same_content() {
     };
     policy(1, true);
     assert!(member.observe_policy());
-    assert!(!member.presentation_allowed() && !member.frame_pending() && !member.take_repaint());
+    assert!(!member.presentation_allowed() && !member.frame_pending());
 
     policy(2, false);
     assert!(member.observe_policy());
     assert!(member.presentation_allowed() && member.frame_pending());
-    assert!(member.take_repaint());
-    assert!(!member.observe_policy() && !member.take_repaint());
+    assert!(!member.observe_policy());
     assert!(member.frame_pending(), "pending until the frame is shown");
     assert_eq!(
         lane(&member, 1),
@@ -1055,7 +1039,7 @@ fn resuming_a_static_member_requests_one_frame_of_the_same_content() {
         "same surface generation and demand"
     );
     assert_eq!(present(&mut member, 1).confirmation, 1);
-    assert!(!member.frame_pending() && !member.take_repaint());
+    assert!(!member.frame_pending());
 }
 
 /// A measured source with `outputs` slots and its first output's counters.

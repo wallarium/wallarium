@@ -23,7 +23,6 @@ use crate::manager::{
     CommitPolicy, CommitPolicyState,
     group_control::{FrameContext, LaneSample, PresentStep},
 };
-use crate::manager_runtime::group_runtime::PresentConfirmation;
 use crate::output_sink::{Acquisition, SurfaceState};
 use std::{
     sync::{
@@ -79,7 +78,9 @@ pub(super) struct Member {
     pub(super) interval: Duration,
     /// (generation, demand) of the last current ACK.
     submitted: Option<(u64, u64)>,
-    repaint: bool,
+    /// The surface generation of the last native present. While it is the
+    /// current one, the surface holds a picture of this member.
+    picture: Option<u64>,
     /// The manager requested a desktop pause of this member.
     pub(super) desktop_paused: bool,
     fenced: bool,
@@ -129,7 +130,7 @@ impl Member {
             source_generation: None,
             interval: Duration::ZERO,
             submitted: None,
-            repaint: true,
+            picture: None,
             desktop_paused: false,
             fenced: false,
             retired: false,
@@ -229,25 +230,10 @@ impl Member {
                 .is_none_or(OutputControl::presentation_allowed)
     }
 
+    /// A frame is due although the content did not change. It goes out when the
+    /// compositor asks for one.
     fn request_repaint(&mut self) {
-        // Keep the frame pending until its receipt, even after the platform
-        // takes the one-shot request for submission permission.
         self.submitted = None;
-        self.repaint = true;
-    }
-
-    pub(super) fn take_repaint(&mut self) -> bool {
-        if self.fenced {
-            return false;
-        }
-        if self
-            .control
-            .as_ref()
-            .is_some_and(OutputControl::take_submission_request)
-        {
-            self.request_repaint();
-        }
-        std::mem::take(&mut self.repaint)
     }
 
     pub(super) fn check_frame(&self) -> Result<(), RenderError> {
@@ -374,7 +360,7 @@ impl Member {
         Ok(())
     }
 
-    /// New surface generation; the next frame repaints without a callback.
+    /// New surface generation, without a picture yet: a frame is due.
     pub(super) fn resized(&mut self) -> Result<(), RenderError> {
         if self.retired || self.fenced {
             return Err(invalid(
@@ -385,7 +371,6 @@ impl Member {
             .generation
             .checked_add(1)
             .ok_or_else(|| invalid("surface generation overflow"))?;
-        self.repaint = true;
         if let Some(measurement) = &self.measurement {
             measurement.generation(self.lifetime, self.generation);
             measurement.count(|counts| &mut counts.generation_changes);
@@ -499,6 +484,7 @@ impl Member {
         lane: LaneSample,
         current: bool,
     ) -> Result<(), RenderError> {
+        self.picture = Some(lane.generation);
         if current {
             self.submitted = Some((lane.generation, lane.demand));
         } else {
@@ -508,29 +494,26 @@ impl Member {
         Ok(())
     }
 
-    /// Acknowledges a confirmed present or schedules a frame for the confirmed
-    /// context. Runs on every update; group control checks the exact identity.
+    /// Answers what the manager asked since the last frame with the picture the
+    /// surface holds (decision `shared/confirmed-by-the-standing-picture`). Runs on
+    /// every update. A newer frame is no better proof, and with the monitor off
+    /// the compositor asks for none.
     pub(super) fn confirm(&mut self) -> Result<bool, RenderError> {
         let Some(control) = &self.control else {
             return Ok(false);
         };
-        if !self.ready || !self.bootstrap_candidate() || self.fenced {
+        // A pause that came meanwhile keeps the picture; a fence, a retirement and
+        // new images have another generation.
+        if !self.ready || self.output_stop.is_stopped() || self.picture != Some(self.generation) {
             return Ok(false);
         }
-        let result = control
-            .confirm_presented(
-                (self.lifetime, self.generation, self.demand),
-                |confirmation| {
-                    if let Some(source) = &self.management {
-                        source.shared_presented(confirmation);
-                    }
-                },
-            )
-            .map_err(|error| invalid(&format!("confirming current sent frame: {error:#}")))?;
-        if result == PresentConfirmation::Repaint {
-            self.request_repaint();
-        }
-        Ok(result == PresentConfirmation::Acknowledged)
+        control
+            .confirm_presented(|confirmation| {
+                if let Some(source) = &self.management {
+                    source.shared_presented(confirmation);
+                }
+            })
+            .map_err(|error| invalid(&format!("confirming the standing picture: {error:#}")))
     }
 }
 
@@ -1103,9 +1086,6 @@ impl Presenter for SharedOutputPresenter {
     fn presentation_allowed(&self) -> bool {
         self.surface_state == SurfaceState::Lost || self.member.presentation_allowed()
     }
-    fn take_submission_request(&mut self) -> bool {
-        self.surface_state == SurfaceState::Lost || self.member.take_repaint()
-    }
     fn surface_input(&mut self, event: wlr_platform::SurfaceInputEvent) -> Result<(), RenderError> {
         match self.member.pointer_event(event) {
             Some(event) => self.source.lock().surface_input(self.member.index, event),
@@ -1255,7 +1235,6 @@ impl Presenter for SharedOutputPresenter {
                     self.member.count(|counts| &mut counts.surface_lost);
                     return Ok(outcome);
                 }
-                self.member.repaint = true;
                 return Ok(PresentOutcome::Skipped);
             }
             Acquisition::Failed(error) => {
