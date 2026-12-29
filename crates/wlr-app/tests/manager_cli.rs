@@ -1203,6 +1203,57 @@ fn cli_change_names_a_wallpaper_that_is_not_here() {
     fixture.stop_controller();
 }
 
+/// A preset finds its wallpaper by the Workshop number only. With a folder name in
+/// its place it is refused by name, even if that folder is in the library, and the
+/// monitor keeps what it had.
+#[test]
+fn cli_change_refuses_a_preset_that_names_its_wallpaper_by_folder() {
+    let mut fixture = Fixture::new();
+    fixture.know_monitors();
+    let library = fixture.root.join("library");
+    for (name, project) in [
+        (
+            "base",
+            serde_json::json!({"type":"scene","file":"scene.json"}),
+        ),
+        ("look", serde_json::json!({"dependency":"base","preset":{}})),
+    ] {
+        fs::create_dir_all(library.join(name)).unwrap();
+        write_json(&fixture, &format!("library/{name}/project.json"), &project);
+    }
+    let text = format!(
+        "[library]\nfolders = [{}]\n\n[monitor.CPU-1]\nwallpaper = \"base\"\n",
+        serde_json::json!(library)
+    );
+    fs::write(fixture.root.join("config.toml"), text).unwrap();
+    fixture.serve();
+    let refused = fixture.change(&serde_json::json!({"monitors":[
+        {"outputs":["CPU-1"],"set":{"wallpaper":"look"}}]}));
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("look is a preset, and the wallpaper base it is made for"),
+        "{stderr}"
+    );
+    let status = fixture.status();
+    let output = named(&status, "CPU-1");
+    assert_eq!(output["wallpaper"], "look", "{status}");
+    assert_eq!(
+        output["absent"],
+        serde_json::json!({"code":"base-not-found","base":"base"}),
+        "{status}"
+    );
+    let shown = &output["desired"];
+    assert_eq!(
+        shown["project"],
+        serde_json::json!(library.join("base").canonicalize().unwrap()),
+        "{status}"
+    );
+    assert!(shown["preset"].is_null(), "{status}");
+    retired(&fixture);
+    fixture.stop_controller();
+}
+
 /// `change` changes the settings it names and keeps the others; `null` is the
 /// default again. A number out of range is refused and changes nothing.
 #[test]
