@@ -39,10 +39,10 @@ fn rotated_frame_tex() -> Vec<u8> {
         tex.extend(word.to_le_bytes());
     }
     let side = FRAME_SIDE as f32;
-    // Duration, origin, then stored order width1, width2, height2, height1.
+    // Duration, origin, then axis X (x, y) and axis Y (x, y).
     for frame in [
         [0.5, 0., 0., side, 0., 0., side],
-        [0.5, side, side, 0., side, -side, 0.],
+        [0.5, side, side, 0., -side, side, 0.],
     ] {
         tex.extend(0_u32.to_le_bytes()); // Both frames are on page zero.
         for value in frame {

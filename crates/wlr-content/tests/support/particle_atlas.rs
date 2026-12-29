@@ -188,8 +188,8 @@ impl AtlasFixture {
                 1. / 64.
             };
             let (origin, x, y) = layout.frame_geometry(frame);
-            // Exact stored order x,y,width1,width2,height2,height1.
-            for value in [duration, origin[0], origin[1], x[0], y[0], x[1], y[1]] {
+            // Exact stored order: origin, axis X (x, y), axis Y (x, y).
+            for value in [duration, origin[0], origin[1], x[0], x[1], y[0], y[1]] {
                 tex.extend(value.to_le_bytes());
             }
         }

@@ -4,8 +4,9 @@
 //! over it (`CPass::resolveTextureAnimationState`). Here every frame is cropped
 //! once and kept compressed (`FrameStore`): BC1–3 as the blocks that cover it,
 //! anything else as RGBA8. The renderer shows each in its own canvas, so the
-//! shader samples the identity transform. Only axis-aligned integral frames are
-//! admitted.
+//! shader samples the identity transform. Frames take whole pixels along the axes
+//! of the page. One stored turned or mirrored is turned back while it is cropped;
+//! a sheet that shows such a frame is kept as RGBA8, because its blocks cannot be.
 
 use std::{
     collections::VecDeque,
@@ -16,10 +17,12 @@ use std::{
 use wlr_cpu::frame_pool::{self, FramePool};
 
 use super::{
-    Header, MipEntry, bc, decode_level, decompress_mip, read_header, read_mip_with_layout, rgba_len,
+    Header, MipEntry, bc, decode_level, decompress_mip, pixel_len, read_header,
+    read_mip_with_layout, rgba_len,
 };
 use crate::assets::Reader;
 use crate::frame_store::{FrameLayout, FrameStoreBuilder, MAX_FRAMES, PackedFrame, crop_rows};
+use crate::texture_sheet::{FrameRecord, FrameTable};
 use crate::{
     AnimationRepeat, ContentError, Limits, RawImage, TexelLayout, TextureSampling, invalid,
     unsupported,
@@ -27,15 +30,64 @@ use crate::{
 
 /// Side of a BC block in pixels.
 const BLOCK: u32 = 4;
-/// One frame-table record: page index, time and six geometry fields.
-const FRAME_RECORD: usize = 32;
 
 /// One validated crop rectangle with its authored display time.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Frame {
     page: usize,
+    /// Corner of the frame's cell nearest to the corner of the page.
     origin: [u32; 2],
+    turn: Turn,
     seconds: f32,
+}
+
+/// How a picture lies in its cell of the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Turn {
+    /// Its rows run down the page.
+    turned: bool,
+    /// Its columns, its rows run against the page.
+    reversed: [bool; 2],
+}
+
+impl Turn {
+    const NONE: Self = Self {
+        turned: false,
+        reversed: [false; 2],
+    };
+
+    /// The cell on the page that holds a picture of this extent.
+    fn cell(self, [width, height]: [u32; 2]) -> [u32; 2] {
+        if self.turned {
+            [height, width]
+        } else {
+            [width, height]
+        }
+    }
+
+    /// Copies the RGBA8 picture of `size` out of its cell at `origin`.
+    fn read(self, page: &[u8], stride: usize, origin: [usize; 2], size: [usize; 2]) -> Vec<u8> {
+        let [width, height] = size;
+        let along = |at: usize, axis: usize| {
+            if self.reversed[axis] {
+                size[axis] - 1 - at
+            } else {
+                at
+            }
+        };
+        let mut out = Vec::with_capacity(width * height * 4);
+        for row in 0..height {
+            for column in 0..width {
+                let (mut x, mut y) = (along(column, 0), along(row, 1));
+                if self.turned {
+                    (x, y) = (y, x);
+                }
+                let start = (origin[1] + y) * stride + (origin[0] + x) * 4;
+                out.extend_from_slice(&page[start..start + 4]);
+            }
+        }
+        out
+    }
 }
 
 /// Layout pages keep after decompression: BC1–3 blocks, or expanded RGBA8.
@@ -273,20 +325,21 @@ fn page_pixels(
 fn crop(
     page: &[u8],
     page_extent: [u32; 2],
-    origin: [u32; 2],
+    frame: &Frame,
     layout: FrameLayout,
 ) -> (Vec<u8>, [u32; 2]) {
     if layout.texels.is_block_compressed() {
-        let level = crop_blocks(page, page_extent, origin, layout);
-        return (level, origin.map(|side| side % BLOCK));
+        let level = crop_blocks(page, page_extent, frame.origin, layout);
+        return (level, frame.origin.map(|side| side % BLOCK));
     }
-    let level = crop_rows(
-        page,
-        page_extent[0] as usize * 4,
-        origin.map(|side| side as usize),
-        layout.extent.map(|side| side as usize),
-        4,
-    );
+    let stride = page_extent[0] as usize * 4;
+    let origin = frame.origin.map(|side| side as usize);
+    let size = layout.extent.map(|side| side as usize);
+    let level = if frame.turn == Turn::NONE {
+        crop_rows(page, stride, origin, size, 4)
+    } else {
+        frame.turn.read(page, stride, origin, size)
+    };
     (level, [0; 2])
 }
 
@@ -299,7 +352,7 @@ fn crop(
 /// frame zero forever (`fmod(t, 0)` is NaN), so the result is static.
 ///
 /// # Errors
-/// Rejects malformed headers/tables/pages, rotated or fractional frames, frames
+/// Rejects malformed headers/tables/pages, skewed or fractional frames, frames
 /// outside their page, budgets, and propagates every checkpoint error.
 pub(crate) fn decode_animated_texture(
     data: &[u8],
@@ -329,7 +382,7 @@ fn decode_on(
     if !header.is_gif() {
         return Err(invalid(asset, "texture is not a spritesheet"));
     }
-    let pages = read_pages(&mut reader, &header, asset, limits)?;
+    let mut pages = read_pages(&mut reader, &header, asset, limits)?;
     checkpoint()?;
     let extents: Vec<[u32; 2]> = pages.iter().map(|page| page.extent).collect();
     let (extent, mut shown) = read_frames(&data[reader.pos..], &extents, asset, limits)?;
@@ -345,7 +398,14 @@ fn decode_on(
                 .map_err(|_| invalid(asset, "spritesheet frame time overflow"))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let texels = page_texels(&header);
+    let mut texels = page_texels(&header);
+    if texels.is_block_compressed() && shown.iter().any(|frame| frame.turn != Turn::NONE) {
+        texels = TexelLayout::Rgba8;
+        for page in &mut pages {
+            let [width, height] = page.extent;
+            page.decoded_len = pixel_len(width, height, asset, limits, texels)?;
+        }
+    }
     let layout = frame_layout(extent, &shown, texels);
     let store = FrameStoreBuilder::new(layout, shown.len(), limits.decoded_bytes, asset)?;
     let shown_on = |index: usize| {
@@ -397,7 +457,7 @@ fn decode_on(
             }
             Part::Frame(slot, frame) => {
                 let in_work = round.in_work(slot);
-                let (level, offset) = crop(&pixels, page.extent, frame.origin, layout);
+                let (level, offset) = crop(&pixels, page.extent, frame, layout);
                 in_work.store(&level, offset);
             }
         };
@@ -469,11 +529,6 @@ fn read_pages<'source>(
     Ok(pages)
 }
 
-fn read_f32(reader: &mut Reader<'_>) -> Result<f32, ContentError> {
-    let bytes = reader.take(4)?;
-    Ok(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-}
-
 /// Parses the exact TEXS0001..0003 suffix (`TextureParser::parseAnimations`).
 fn read_frames(
     suffix: &[u8],
@@ -481,88 +536,78 @@ fn read_frames(
     asset: &str,
     limits: Limits,
 ) -> Result<([u32; 2], Vec<Frame>), ContentError> {
-    let mut reader = Reader::new(suffix, asset);
-    let version = match reader.take(9)? {
-        b"TEXS0001\0" => 1,
-        b"TEXS0002\0" => 2,
-        b"TEXS0003\0" => 3,
-        _ => return Err(unsupported(asset, "spritesheet table other than TEXS1..3")),
-    };
-    let count = reader.u32()? as usize;
-    if !(1..=MAX_FRAMES).contains(&count) {
-        return Err(unsupported(
-            asset,
-            format!("spritesheet with {count} frames (supported 1..{MAX_FRAMES})"),
-        ));
-    }
-    let canvas = if version == 3 {
-        Some([reader.u32()?, reader.u32()?])
-    } else {
-        None
-    };
-    if suffix.len() - reader.pos != count * FRAME_RECORD {
-        return Err(invalid(
-            asset,
-            "spritesheet frame table length or trailing bytes",
-        ));
-    }
-    let mut extent = canvas;
-    let mut frames = Vec::with_capacity(count);
-    for _ in 0..count {
-        let page = reader.u32()? as usize;
-        let seconds = read_f32(&mut reader)?;
-        // TEXS0001 stores integers; record order is x, y, width1, width2,
-        // height2, height1 (the two cross terms are unknown in TEXS0001).
-        let mut geometry = [0f32; 6];
-        for value in &mut geometry {
-            *value = if version == 1 {
-                reader.u32()? as f32
-            } else {
-                read_f32(&mut reader)?
-            };
-        }
-        if version == 1 {
-            geometry[3] = 0.;
-            geometry[4] = 0.;
-        }
-        let [x, y, width, cross_x, cross_y, height] = geometry;
+    let (table, mut reader) = FrameTable::read(suffix, asset, MAX_FRAMES)?;
+    let mut extent = table.canvas;
+    let mut frames = Vec::with_capacity(table.count);
+    for _ in 0..table.count {
+        let record = table.record(&mut reader)?;
+        let seconds = record.seconds;
         if !seconds.is_finite() || seconds < 0. {
             return Err(invalid(
                 asset,
                 "spritesheet frame time must be finite nonnegative",
             ));
         }
-        if cross_x != 0. || cross_y != 0. {
-            return Err(unsupported(asset, "rotated spritesheet frame"));
-        }
-        let integral = |value: f32| value.is_finite() && value >= 0. && value.fract() == 0.;
-        if ![x, y, width, height].into_iter().all(integral) || width < 1. || height < 1. {
-            return Err(unsupported(asset, "fractional or empty spritesheet frame"));
-        }
-        let frame_extent = [width as u32, height as u32];
+        let (origin, turn, frame_extent) = placed(&record, asset)?;
         rgba_len(frame_extent[0], frame_extent[1], asset, limits)?;
         if *extent.get_or_insert(frame_extent) != frame_extent {
             return Err(unsupported(asset, "spritesheet frames of different sizes"));
         }
+        let page = record.page as usize;
         let page_extent = pages
             .get(page)
             .ok_or_else(|| invalid(asset, "spritesheet frame page index"))?;
-        let origin = [x as u32, y as u32];
+        let cell = turn.cell(frame_extent);
         for axis in 0..2 {
-            if u64::from(origin[axis]) + u64::from(frame_extent[axis])
-                > u64::from(page_extent[axis])
-            {
+            if u64::from(origin[axis]) + u64::from(cell[axis]) > u64::from(page_extent[axis]) {
                 return Err(invalid(asset, "spritesheet frame outside its page"));
             }
         }
         frames.push(Frame {
             page,
             origin,
+            turn,
             seconds,
         });
     }
     let extent = extent.ok_or_else(|| invalid(asset, "empty spritesheet"))?;
     Ok((extent, frames))
+}
+
+/// Where the cell of a frame begins, how its picture lies there and its extent.
+fn placed(record: &FrameRecord, asset: &str) -> Result<([u32; 2], Turn, [u32; 2]), ContentError> {
+    let FrameRecord {
+        origin,
+        axis_x: [xx, xy],
+        axis_y: [yx, yy],
+        ..
+    } = *record;
+    let (turned, sides) = if xy == 0. && yx == 0. {
+        (false, [xx, yy])
+    } else if xx == 0. && yy == 0. {
+        (true, [xy, yx])
+    } else {
+        return Err(unsupported(
+            asset,
+            "spritesheet frame turned by other than a right angle",
+        ));
+    };
+    // A side that runs against the page begins at its far end.
+    let corner = [origin[0] + (xx + yx).min(0.), origin[1] + (xy + yy).min(0.)];
+    let size = sides.map(f32::abs);
+    let integral = |value: f32| value.is_finite() && value >= 0. && value.fract() == 0.;
+    if !corner.into_iter().chain(size).all(integral) || size.iter().any(|side| *side < 1.) {
+        return Err(unsupported(asset, "fractional or empty spritesheet frame"));
+    }
+    let turn = Turn {
+        turned,
+        reversed: sides.map(|side| side < 0.),
+    };
+    Ok((
+        corner.map(|side| side as u32),
+        turn,
+        size.map(|side| side as u32),
+    ))
 }
 
 #[cfg(test)]

@@ -56,6 +56,7 @@ pub mod shader;
 mod text;
 mod texture;
 mod texture_animation;
+mod texture_sheet;
 mod unity;
 mod video_texture;
 mod warning;

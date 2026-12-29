@@ -163,9 +163,9 @@ fn zero_durations_follow_upstream_subtraction_walk() {
 }
 
 #[test]
-fn rejects_rotated_fractional_outside_and_mismatched_frames() {
+fn rejects_skewed_fractional_outside_and_mismatched_frames() {
     let cases: [(&str, [f32; 6]); 4] = [
-        ("rotated", [0., 0., 2., 1., 0., 2.]),
+        ("skewed", [0., 0., 2., 1., 0., 2.]),
         ("fractional", [0.5, 0., 2., 0., 0., 2.]),
         ("outside", [3., 0., 2., 0., 0., 2.]),
         ("size", [0., 0., 1., 0., 0., 2.]),
@@ -186,6 +186,124 @@ fn rejects_rotated_fractional_outside_and_mismatched_frames() {
     let mut sheet = Sheet::grid(&[0.1]);
     sheet.frames[0].1 = f32::NAN;
     assert!(decode(&sheet.bytes(), Limits::default()).is_err());
+}
+
+/// Every way a `width`×`height` frame can lie along the axes of a page with the
+/// corner of its cell at `at`: four turns, each also mirrored. The numbers are in
+/// the order of the file: origin, axis X (x, y), axis Y (x, y).
+fn turns([width, height]: [f32; 2], at: [f32; 2]) -> Vec<[f32; 6]> {
+    let mut all = Vec::new();
+    for turned in [false, true] {
+        for x in [width, -width] {
+            for y in [height, -height] {
+                let [xx, xy, yx, yy] = if turned {
+                    [0., x, y, 0.]
+                } else {
+                    [x, 0., 0., y]
+                };
+                let origin = [at[0] - (xx + yx).min(0.), at[1] - (xy + yy).min(0.)];
+                all.push([origin[0], origin[1], xx, xy, yx, yy]);
+            }
+        }
+    }
+    all
+}
+
+/// What the engine's vertex shader shows of an RGBA8 page `side` pixels wide:
+/// `origin + u * axis_x + v * axis_y` in the middle of every pixel.
+fn sampled(page: &[u8], side: u32, [width, height]: [u32; 2], frame: [f32; 6]) -> Vec<u8> {
+    let [x, y, xx, xy, yx, yy] = frame;
+    let mut out = Vec::new();
+    for row in 0..height {
+        for column in 0..width {
+            let u = (column as f32 + 0.5) / width as f32;
+            let v = (row as f32 + 0.5) / height as f32;
+            let column = (x + u * xx + v * yx).floor() as u32;
+            let row = (y + u * xy + v * yy).floor() as u32;
+            let start = ((row * side + column) * 4) as usize;
+            out.extend_from_slice(&page[start..start + 4]);
+        }
+    }
+    out
+}
+
+/// `data` with its frame table replaced by `frames` of page zero.
+fn with_table(data: &[u8], version: u8, canvas: [u32; 2], frames: &[[f32; 6]]) -> Vec<u8> {
+    let table = data
+        .windows(8)
+        .rposition(|bytes| bytes == b"TEXS0002")
+        .unwrap();
+    let mut out = data[..table].to_vec();
+    out.extend_from_slice(format!("TEXS000{version}\0").as_bytes());
+    le(&mut out, &[frames.len() as u32]);
+    if version == 3 {
+        le(&mut out, &canvas);
+    }
+    for frame in frames {
+        le(&mut out, &[0]);
+        for value in std::iter::once(&0.1).chain(frame) {
+            out.extend_from_slice(&f32::to_le_bytes(*value));
+        }
+    }
+    out
+}
+
+#[test]
+fn turned_and_mirrored_frames_show_the_pixels_their_axes_name() {
+    let mut sheet = Sheet::grid(&[0.1]);
+    sheet.pages = vec![[16, 8]];
+    let frames = turns([4., 2.], [5., 1.]);
+    let page = page([16, 8], 0);
+    for version in [2, 3] {
+        let data = with_table(&sheet.bytes(), version, [4, 2], &frames);
+        let (image, _) = decode(&data, Limits::default()).unwrap();
+        assert_eq!(image.extent(), [4, 2], "TEXS{version}");
+        for (index, &frame) in frames.iter().enumerate() {
+            let time = Duration::from_millis(index as u64 * 100 + 50);
+            assert_eq!(
+                image.frame_at(time).rgba,
+                sampled(&page, 16, [4, 2], frame),
+                "TEXS{version} {frame:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_turned_frame_in_a_compressed_sheet_shows_its_decoded_pixels() {
+    let blocks: Vec<u8> = (0..1024u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    let mut frames = turns([6., 5.], [9., 6.]);
+    frames.extend(turns([6., 5.], [3., 17.]));
+    for (name, format, blocks) in [
+        ("BC1", 7, &blocks[..512]),
+        ("BC2", 6, &blocks[..]),
+        ("BC3", 4, &blocks[..]),
+    ] {
+        let (data, _) = sheet_of(format, 2, blocks, None);
+        let data = with_table(&data, 3, [6, 5], &frames);
+        let (image, _) = decode(&data, Limits::default()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let page = decode_level(
+            blocks.to_vec(),
+            32,
+            32,
+            format,
+            2 | 4,
+            u32::MAX,
+            name,
+            Limits::default(),
+        )
+        .unwrap();
+        for (index, &frame) in frames.iter().enumerate() {
+            let time = Duration::from_millis(index as u64 * 100 + 50);
+            assert_eq!(
+                image.frame_at(time).rgba,
+                sampled(&page.rgba, 32, [6, 5], frame),
+                "{name} {frame:?}"
+            );
+        }
+    }
 }
 
 /// A one-page 32×32 sheet of any TEX format whose 6×5 frames start at every
@@ -358,7 +476,7 @@ fn rejects_truncation_trailing_bytes_and_frame_count_bombs() {
     trailing.push(0);
     assert!(decode(&trailing, Limits::default()).is_err());
     let mut bomb = data;
-    let count_at = bomb.len() - 2 * FRAME_RECORD - 4;
+    let count_at = bomb.len() - 2 * crate::texture_sheet::RECORD_BYTES - 4;
     bomb[count_at..count_at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
     assert!(matches!(
         decode(&bomb, Limits::default()),
@@ -455,6 +573,7 @@ fn more_frames_begin_as_soon_as_the_stored_ones_turn_out_small() {
     let frame = Frame {
         page: 0,
         origin: [0; 2],
+        turn: Turn::NONE,
         seconds: 1.,
     };
     let mut frames: VecDeque<_> = (0..8).map(|slot| (slot, &frame)).collect();
@@ -512,6 +631,7 @@ fn a_frame_that_ends_late_is_not_charged_for_those_that_ended_before() {
     let frame = Frame {
         page: 0,
         origin: [0; 2],
+        turn: Turn::NONE,
         seconds: 1.,
     };
     let mut frames: VecDeque<_> = (0..12).map(|slot| (slot, &frame)).collect();
@@ -557,6 +677,7 @@ fn a_panicking_job_ends_the_round_and_reaches_the_caller() {
         let frame = Frame {
             page: 0,
             origin: [0; 2],
+            turn: Turn::NONE,
             seconds: 1.,
         };
         let mut frames: VecDeque<_> = (0..8).map(|slot| (slot, &frame)).collect();

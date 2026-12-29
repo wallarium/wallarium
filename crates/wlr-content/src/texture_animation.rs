@@ -7,7 +7,11 @@ use std::{mem::size_of, time::Duration};
 
 use serde_json::Value;
 
-use crate::{ContentError, Limits, assets::Reader, invalid, unsupported};
+use crate::{
+    ContentError, Limits, invalid,
+    texture_sheet::{FrameRecord, FrameTable},
+    unsupported,
+};
 
 const MAX_FRAMES: usize = 4096;
 const MAX_METADATA: usize = 1 << 20;
@@ -137,16 +141,11 @@ pub fn parse_texs_metadata(
             return Err(invalid(asset, "atlas physical page extent"));
         }
     }
-    let mut reader = Reader::new(suffix, asset);
-    let version = match reader.take(9)? {
-        b"TEXS0002\0" => 2,
-        b"TEXS0003\0" => 3,
-        _ => return Err(unsupported(asset, "atlas metadata other than TEXS2/3")),
-    };
-    let count = reader.u32()? as usize;
-    if !(1..=MAX_FRAMES).contains(&count) {
-        return Err(invalid(asset, "atlas frame count outside 1..4096"));
+    let (table, mut reader) = FrameTable::read(suffix, asset, MAX_FRAMES)?;
+    if table.version == 1 {
+        return Err(unsupported(asset, "atlas metadata other than TEXS2/3"));
     }
+    let FrameTable { count, canvas, .. } = table;
     let metadata_charge = count
         .checked_mul(size_of::<AtlasFrame>())
         .and_then(|bytes| bytes.checked_add(size_of::<AtlasMetadata>()))
@@ -157,18 +156,6 @@ pub fn parse_texs_metadata(
     {
         return Err(invalid(asset, "atlas metadata charge exceeds budget"));
     }
-    let canvas = if version == 3 {
-        Some([reader.u32()?, reader.u32()?])
-    } else {
-        None
-    };
-    // Check the entire fixed-size table before reserving its returned storage.
-    let remaining = count
-        .checked_mul(32)
-        .ok_or_else(|| invalid(asset, "atlas frame table overflow"))?;
-    if suffix.len().checked_sub(reader.pos) != Some(remaining) {
-        return Err(invalid(asset, "atlas frame table length or trailing bytes"));
-    }
     checkpoint()?;
     let mut frames = Vec::new();
     frames
@@ -178,8 +165,13 @@ pub fn parse_texs_metadata(
     let mut logical_extent = canvas;
     for _ in 0..count {
         checkpoint()?;
-        let page = reader.u32()?;
-        let duration = read_float(&mut reader)?;
+        let FrameRecord {
+            page,
+            seconds: duration,
+            origin,
+            axis_x,
+            axis_y,
+        } = table.record(&mut reader)?;
         if !duration.is_finite() || duration < 0. {
             return Err(invalid(
                 asset,
@@ -193,18 +185,11 @@ pub fn parse_texs_metadata(
         } else {
             raw_duration = Some(duration);
         }
-        let origin = [read_float(&mut reader)?, read_float(&mut reader)?];
-        // Stored order: width1,width2,height2,height1. UV matrix columns differ
-        // from adjacent on-disk values; retain both cross terms explicitly.
-        let w1 = read_float(&mut reader)?;
-        let w2 = read_float(&mut reader)?;
-        let h2 = read_float(&mut reader)?;
-        let h1 = read_float(&mut reader)?;
         let frame = AtlasFrame {
             page,
             origin,
-            basis_x: [w1, h2],
-            basis_y: [w2, h1],
+            basis_x: axis_x,
+            basis_y: axis_y,
         };
         let extent = frame_extent(&frame, asset, limits)?;
         if let Some(expected) = logical_extent {
@@ -255,11 +240,6 @@ pub fn parse_texs_metadata(
         timing_source,
         metadata_charge,
     })
-}
-
-fn read_float(reader: &mut Reader<'_>) -> Result<f32, ContentError> {
-    let bytes = reader.take(4)?;
-    Ok(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
 fn frame_extent(frame: &AtlasFrame, asset: &str, limits: Limits) -> Result<[u32; 2], ContentError> {
@@ -575,13 +555,13 @@ mod tests {
     #[test]
     fn atlas_affine_columns_rotation_and_full_corner_validation() {
         let mut bytes = fixture(2, 1, 1.);
-        // raw x,y,w1,w2,h2,h1 =128,0,0,-128,128,0.
+        // The file stores the origin, then axis X (x, y), then axis Y (x, y).
         for (offset, value) in [
             (21, 128.),
             (25, 0.),
             (29, 0.),
-            (33, -128.),
-            (37, 128.),
+            (33, 128.),
+            (37, -128.),
             (41, 0.),
         ] {
             set_float(&mut bytes, offset, value);
@@ -614,6 +594,40 @@ mod tests {
         );
         set_float(&mut bytes, 21, -1000.);
         assert!(parse(&bytes, None).is_err());
+    }
+
+    /// A 40x20 picture stored a quarter turn round takes 20x40 pixels of the page.
+    #[test]
+    fn atlas_turned_oblong_frame_keeps_the_canvas_of_the_picture() {
+        for version in [2, 3] {
+            let mut bytes = if version == 2 {
+                b"TEXS0002\0".to_vec()
+            } else {
+                b"TEXS0003\0".to_vec()
+            };
+            bytes.extend(1u32.to_le_bytes());
+            if version == 3 {
+                bytes.extend([40u32, 20].map(u32::to_le_bytes).concat());
+            }
+            bytes.extend(0u32.to_le_bytes());
+            for value in [1f32, 44., 42., 0., -40., 20., 0.] {
+                bytes.extend(value.to_le_bytes());
+            }
+            let atlas = parse_texs_metadata(
+                &bytes,
+                &[[128, 64]],
+                None,
+                "turned.tex",
+                Limits::default(),
+                &mut || Ok(()),
+            )
+            .unwrap();
+            assert_eq!(atlas.logical_extent(), [40, 20], "TEXS{version}");
+            let frame = atlas.frame_at(Duration::ZERO);
+            assert_eq!(frame.origin(), [44., 42.]);
+            assert_eq!(frame.basis_x(), [0., -40.]);
+            assert_eq!(frame.basis_y(), [20., 0.]);
+        }
     }
 
     #[test]
