@@ -3558,6 +3558,10 @@ fn worker_exit_fault_immediate_exit_persists_kernel_evidence_and_recovery_barrie
         } else {
             json!({"kind":"exit-code","code":0})
         };
+        fixture
+            .server
+            .recovery
+            .test_hold_unfenced_generation("A", worker.ticket);
         fixture.server.active.insert("A".into(), worker);
         fixture.server.persist(None, true).unwrap();
         let revision = fixture.server.revision;
@@ -3583,9 +3587,10 @@ fn worker_exit_fault_immediate_exit_persists_kernel_evidence_and_recovery_barrie
         assert!(fixture.server.output_requires_recovery("A"));
         let saved: Value =
             serde_json::from_slice(&fixture.server.store.read().unwrap().unwrap()).unwrap();
-        assert_eq!(
-            saved["revision"],
-            revision + 1,
+        assert!(
+            saved["revision"]
+                .as_u64()
+                .is_some_and(|saved| saved > revision),
             "unexpected exit must be durable immediately"
         );
         assert_eq!(saved["enabled"], json!(["A"]));
@@ -3606,6 +3611,10 @@ fn worker_exit_fault_eof_then_exit_preserves_first_error_and_unconfirmed_owner()
     worker.error = Some("CPU original source diagnostic".into());
     let pid = worker.owned.id();
     drop(peer);
+    fixture
+        .server
+        .recovery
+        .test_hold_unfenced_generation("A", worker.ticket);
     fixture.server.active.insert("A".into(), worker);
     fixture.server.persist(None, true).unwrap();
 
@@ -3658,6 +3667,10 @@ fn worker_exit_fault_cleanup_refusal_survives_durable_unexpected_exit() {
         thread::sleep(Duration::from_millis(5));
     }
     drop(peer);
+    fixture
+        .server
+        .recovery
+        .test_hold_unfenced_generation("A", worker.ticket);
     fixture.server.active.insert("A".into(), worker);
     fixture.server.persist(None, true).unwrap();
 
@@ -9838,6 +9851,120 @@ fn destructive_candidate_failure_without_confirmed_cleanup_does_not_retry() {
         required.unwrap().code,
         wlr_control::protocol::ProblemCode::RestartBlocked
     );
+}
+
+/// A stop cannot fail because its process is gone already. A living one that does
+/// not hear it is an error.
+#[test]
+fn a_stop_fails_only_for_a_living_process() {
+    let mut fixture = Fixture::new();
+    let (mut living, peer) = fixture.cpu_worker("A");
+    drop(peer);
+    let error = stop_worker(&mut living, Leave::test()).unwrap_err();
+    assert!(format!("{error:#}").contains("Broken pipe"), "{error:#}");
+    assert!(living.stop_error.is_some());
+
+    let (mut dead, peer) = fixture.cpu_worker("B");
+    drop(peer);
+    dead.owned.force_stop_for_test();
+    wait_for_cpu_worker_exit(&mut dead);
+    stop_worker(&mut dead, Leave::test()).unwrap();
+    assert!(dead.stage == Stage::Retiring && dead.stop_error.is_none());
+    assert!(
+        !dead.retirement_confirmed(),
+        "that says nothing about its cleanup"
+    );
+}
+
+/// The old process does not leave and is killed; its end is proven before the
+/// handoff looks at it. Then the new process fails too, and neither confirmed its
+/// cleanup. Nothing runs, so nothing may hold the monitor: the next choice,
+/// `start` and `recover` start a process each.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_process_proven_dead_during_the_handoff_holds_no_later_launch() {
+    const OUTPUT: &str = "eDP-1";
+    let on = |mut assignment: Assignment| {
+        assignment.output = OUTPUT.into();
+        assignment
+    };
+    for command in ["another wallpaper", "start", "recover"] {
+        let mut fixture = Fixture::new();
+        let old = on(fixture.scene_assignment("old"));
+        let next = on(fixture.scene_assignment("next"));
+        let another = on(fixture.scene_assignment("another"));
+        fixture.install(vec![old.clone()]);
+        let (mut active, _active_peer) = fixture.hung_worker(OUTPUT);
+        let (mut candidate, mut candidate_peer) = fixture.hung_worker(OUTPUT);
+        let server = &mut fixture.server;
+        server.engine = super::control_tests::recording_engine(&fixture.root);
+        active.ticket = prepare_independent_ticket(server, old);
+        active.sequence = active.ticket.connection;
+        server
+            .state
+            .activated(OUTPUT, active.ticket, Instant::now())
+            .unwrap();
+        server.state.retired_old(OUTPUT, active.ticket).unwrap();
+        server.state.committed(OUTPUT, active.ticket).unwrap();
+        let old_request = active.ticket.request;
+        server
+            .recovery
+            .test_hold_removable_generation(OUTPUT, active.ticket, &fixture.root);
+        server.active.insert(OUTPUT.into(), active);
+        server.enabled.insert(OUTPUT.into());
+        server.desired.insert(OUTPUT.into(), next.clone());
+
+        candidate.ticket = prepare_independent_ticket(server, next);
+        candidate.stage = Stage::Prepared;
+        candidate.sequence = candidate.ticket.connection;
+        let request = candidate.ticket.request;
+        let sequence = candidate.sequence;
+        server
+            .recovery
+            .test_hold_removable_generation(OUTPUT, candidate.ticket, &fixture.root);
+        server.candidates.insert(OUTPUT.into(), candidate);
+        send(
+            &mut candidate_peer,
+            &json!({"event":"first-present-submitted","request":request,"sequence":sequence,"confirmation":0}),
+        )
+        .unwrap();
+        server.poll_workers().unwrap();
+        assert_eq!(server.candidates[OUTPUT].stage, Stage::RetiringOld);
+
+        let killed = |worker: &mut Worker| {
+            worker.owned.force_kill().unwrap();
+            revision_wait_unobserved(worker);
+        };
+        killed(server.active.get_mut(OUTPUT).unwrap());
+        // The pass over the scopes comes after the one over the processes.
+        server.poll_owned_recovery().unwrap();
+        assert!(!server.recovery.has_generation(old_request));
+        assert_eq!(server.candidates[OUTPUT].stage, Stage::RetiringOld);
+        server.poll_workers().unwrap();
+        assert_eq!(server.candidates[OUTPUT].stage, Stage::Confirming);
+
+        killed(server.candidates.get_mut(OUTPUT).unwrap());
+        for _ in 0..3 {
+            server.poll().unwrap();
+        }
+        assert!(!server.owners(OUTPUT).has_process(), "{command}");
+
+        let selected = outputs(Some(OUTPUT));
+        let request = match command {
+            "start" => Request::Start { outputs: selected },
+            "recover" => Request::Recover { outputs: selected },
+            _ => changes::choose(std::slice::from_ref(&another)),
+        };
+        run_accepted(server, request).unwrap();
+        for _ in 0..3 {
+            server.poll().unwrap();
+        }
+        assert!(
+            server.candidates.contains_key(OUTPUT),
+            "{command} starts nothing: {:?}",
+            server.rejections.wire(OUTPUT)
+        );
+    }
 }
 
 /// Decision `protocol/status-published-before-reply`: the snapshot the

@@ -6136,7 +6136,7 @@ impl Server {
                             .unwrap_or(crate::manager::OutputRecoveryRequired::MESSAGE),
                     );
                 }
-                self.quarantine.push(worker);
+                self.quarantine(worker);
                 let saved = self.persist(None, self.runtime_active());
                 deferred = crate::web::finish(deferred, saved);
                 continue;
@@ -6182,7 +6182,7 @@ impl Server {
                     }
                 }
                 if !matches!(exited, Ok(false)) {
-                    self.quarantine.push(worker);
+                    self.quarantine(worker);
                 }
                 let saved = self.persist(None, self.runtime_active());
                 let exited = crate::web::finish(exited.map(drop), saved);
@@ -6747,7 +6747,17 @@ impl Server {
         if !worker.superseded() {
             worker.candidate_retirement = CandidateRetirement::Quarantined;
         }
-        self.quarantine.push(worker);
+        self.quarantine(worker);
+    }
+
+    /// Holds `worker` and its output until the end of its generation is proven:
+    /// that proof is all that releases it ([`Self::release_quarantined_worker`]).
+    /// The scopes are looked at after the processes, so the proof can come first,
+    /// while a handoff still keeps the worker. Then nothing is left to wait for.
+    fn quarantine(&mut self, worker: Worker) {
+        if worker.exit.is_none() || self.recovery.has_generation(worker.ticket.request) {
+            self.quarantine.push(worker);
+        }
     }
 
     fn superseded_candidate_holds_output(&self, name: &str) -> bool {
@@ -7234,7 +7244,7 @@ impl Server {
                     self.store_owed = true;
                 }
                 if !cleanup_confirmed {
-                    self.quarantine.push(old);
+                    self.quarantine(old);
                 }
                 self.state.retired_old(name, worker.ticket)?;
                 // A change replaced the wallpaper of this output.
@@ -7930,10 +7940,13 @@ fn request_worker_stop(worker: &mut Worker, _: Leave, drained: Result<()>) -> Re
         // A stop overrides a park: a late receipt is ignored.
         worker.stop = WorkerStop::NotRequested;
     }
-    if worker.superseded() && worker.exit.is_some() {
-        // The successor still needs a cleanup outcome, even after reap.
+    if worker.exit.is_some() {
+        // Nobody is left to ask. Its cleanup still needs an outcome, even after reap.
         if worker.stage != Stage::CleanupUnconfirmed {
             worker.stage = Stage::Retiring;
+        }
+        if !worker.superseded() {
+            worker.deadline = None;
         }
         return drained;
     }
