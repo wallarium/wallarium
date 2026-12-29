@@ -88,6 +88,7 @@ fn nonempty_or_undefined_property_refuses_before_literal_property_key_lookup() {
 #[test]
 fn nonempty_without_resolved_origin_refuses_without_reading_original_tex() {
     let f = Fixture::new(json!("files/replacement.png"));
+    f.write("scene.json",br#"{"general":{"orthogonalprojection":{"width":32,"height":16}},"objects":[{"image":"models/image.json","size":[2,2]}]}"#);
     std::fs::remove_file(f.0.join("materials/original.tex")).unwrap();
     assert!(
         matches!(load_scene(&f.0,None),Err(ContentError::Unsupported{asset,feature}) if asset=="files/replacement.png" && feature=="scene texture import requires retained ResolvedProject")

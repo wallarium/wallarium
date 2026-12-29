@@ -96,6 +96,8 @@ hidden layer that needs it is only skipped.
 - [x] Image layers: `.tex` textures (including compressed formats), imported PNG, JPEG, GIF and WebP
   images, animated sprite sheets and animated GIF
   (partial: animated PNG and animated WebP imports are refused)
+- [x] A picture of your own in place of the author's fills the layer: what does not fit its shape is
+  cropped evenly on both sides (partial: only from a preset)
 - [x] Blend modes, alpha, colour, brightness, alignment, visibility
 - [x] Composition layers, fullscreen layers and layers that read the scene behind them
   (`copybackground`) (partial: composition groups cannot be nested)

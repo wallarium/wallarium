@@ -279,7 +279,7 @@ impl Fixture {
             f.file("materials/effect.json", br#"{"passes":[{"shader":"renamed_raw_effect","textures":[null,"missing-unused-mask"],"usertextures":[null,"picture"]}]}"#)?;
             f.file("shaders/renamed_raw_effect.vert", EFFECT_VERTEX)?;
             f.file("shaders/renamed_raw_effect.frag", EFFECT_FRAGMENT)?;
-            f.file("scene.json",br#"{"general":{"orthogonalprojection":{"width":1,"height":1}},"objects":[{"image":"models/image.json","origin":[0.5,0.5,0],"size":[1,1],"effects":[{"file":"effect.json","passes":[{}]}]}]}"#)?;
+            f.file("scene.json",br#"{"general":{"orthogonalprojection":{"width":1,"height":1}},"objects":[{"image":"models/image.json","origin":[0.5,0.5,0],"size":[2,1],"scale":[0.5,1,1],"effects":[{"file":"effect.json","passes":[{}]}]}]}"#)?;
         } else {
             f.file("materials/image.json", br#"{"passes":[{"shader":"genericimage2","textures":["missing-unused-original"],"usertextures":["picture"]}]}"#)?;
             f.file(
@@ -290,7 +290,7 @@ impl Fixture {
                 "shaders/genericimage2.frag",
                 include_bytes!("../../wlr-content/src/shader/reference/genericimage2.frag"),
             )?;
-            f.file("scene.json", if row { br#"{"general":{"orthogonalprojection":{"width":1,"height":1}},"objects":[{"image":"models/image.json","origin":[0.375,0.5,0],"size":[1,1]}]}"# } else { br#"{"general":{"orthogonalprojection":{"width":1,"height":1}},"objects":[{"image":"models/image.json","origin":[0.5,0.5,0],"size":[1,1]}]}"# })?;
+            f.file("scene.json", if row { br#"{"general":{"orthogonalprojection":{"width":1,"height":1}},"objects":[{"image":"models/image.json","origin":[0.375,0.5,0],"size":[2,1],"scale":[0.5,1,1]}]}"# } else { br#"{"general":{"orthogonalprojection":{"width":1,"height":1}},"objects":[{"image":"models/image.json","origin":[0.5,0.5,0],"size":[1,1]}]}"# })?;
         }
         Ok(f)
     }

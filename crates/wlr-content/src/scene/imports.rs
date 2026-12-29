@@ -8,7 +8,9 @@ use crate::{
     ContentError, PassTexture, RawImageSource, ResolvedProject, SceneLoadOptions, TextureAddress,
     TextureFilter, TextureSampling,
     assets::{AssetBytes, Assets},
-    invalid, unsupported,
+    invalid,
+    raw_image::{Crop, decode_cropped},
+    unsupported,
 };
 use serde_json::Value;
 use std::{collections::BTreeMap, fs::File};
@@ -17,9 +19,24 @@ use std::{collections::BTreeMap, fs::File};
 /// decoded frames deliberately; each binding retains its own sampling policy.
 pub(super) struct TextureImports<'resolved> {
     resolved: Option<&'resolved ResolvedProject>,
-    cache: BTreeMap<String, RawImageSource>,
+    cache: BTreeMap<String, Import>,
     materials: crate::shader::pass::MaterialRegistry,
-    new_imports: Option<Vec<String>>,
+    /// Property and extent of every part decoded since [`TextureImports::begin_image`].
+    new_imports: Option<Vec<(String, [u32; 2])>>,
+}
+
+/// One picture file and the parts of it that layers of different shapes show.
+struct Import {
+    stamp: FileStamp,
+    /// Extent of the whole picture.
+    whole: [u32; 2],
+    /// Parts with distinct extents.
+    parts: Vec<RawImageSource>,
+}
+impl Import {
+    fn part(&self, extent: [u32; 2]) -> Option<&RawImageSource> {
+        self.parts.iter().find(|part| part.extent() == extent)
+    }
 }
 
 /// Change stamp of an opened import; see `fs_beneath::ChangeStamp` for its strength.
@@ -41,10 +58,14 @@ impl FileStamp {
     }
     fn verify(&self, file: &File, asset: &str) -> Result<(), ContentError> {
         if *self != Self::read(file, asset)? {
-            return Err(invalid(asset, "preset import changed during preparation"));
+            return Err(changed(asset));
         }
         Ok(())
     }
+}
+
+fn changed(asset: &str) -> ContentError {
+    invalid(asset, "preset import changed during preparation")
 }
 
 /// Metadata-only host authority, independent of worker texture name strings.
@@ -52,12 +73,23 @@ impl FileStamp {
 pub(super) struct BindingPlan {
     bindings: BTreeMap<u32, TextureBinding>,
     asset: String,
+    /// Size of the layer whose own picture is in slot zero. A picture a person
+    /// picks for that slot is cropped to these proportions. An effect has none:
+    /// its slot zero is the layer drawn so far.
+    layer: Option<[f32; 2]>,
 }
 impl BindingPlan {
     pub(super) fn base(material: String, bindings: TextureBindings) -> Self {
         Self {
             bindings: bindings.textures,
             asset: material,
+            layer: None,
+        }
+    }
+    pub(super) fn cropped_to(self, layer: [f32; 2]) -> Self {
+        Self {
+            layer: Some(layer),
+            ..self
         }
     }
     pub(super) fn effect_pass(
@@ -99,6 +131,7 @@ impl BindingPlan {
         Ok(Self {
             bindings: bindings.textures,
             asset: format!("{name} pass{index}"),
+            layer: None,
         })
     }
     /// Native Tint shares exactly the same retained import authority and sparse
@@ -128,6 +161,7 @@ impl BindingPlan {
         let plan = Self {
             bindings: map.textures,
             asset: name.into(),
+            layer: None,
         };
         Ok((plan, material, material_name.into()))
     }
@@ -172,7 +206,7 @@ impl BindingPlan {
         super::check_preparation(options, name)?;
         let source = match binding {
             Some(TextureBinding::Import { property, relative }) => crate::TintMaskSource::Raw(
-                imports.load(property, relative, assets, budget, options)?,
+                imports.load(property, relative, None, assets, budget, options)?,
             ),
             Some(TextureBinding::Asset(_)) | None => crate::TintMaskSource::Asset(
                 crate::shader::pass::load_texture(assets, name, budget, &|| {
@@ -218,9 +252,12 @@ impl BindingPlan {
             TextureBinding::Asset(name) => {
                 imports.materials.load(assets, name, slot, budget, options)
             }
-            TextureBinding::Import { property, relative } => imports
-                .load(property, relative, assets, budget, Some(options))
-                .map(PassTexture::Raw),
+            TextureBinding::Import { property, relative } => {
+                let shape = self.layer.filter(|_| slot == 0);
+                imports
+                    .load(property, relative, shape, assets, budget, Some(options))
+                    .map(PassTexture::Raw)
+            }
         }
     }
 }
@@ -310,15 +347,22 @@ impl<'resolved> TextureImports<'resolved> {
         let new_imports = self.new_imports.take().unwrap_or_default();
         if !commit {
             self.materials = committed_materials;
-            for property in new_imports {
-                self.cache.remove(&property);
+            for (property, extent) in new_imports {
+                if let Some(import) = self.cache.get_mut(&property) {
+                    import.parts.retain(|part| part.extent() != extent);
+                    if import.parts.is_empty() {
+                        self.cache.remove(&property);
+                    }
+                }
             }
         }
     }
+    /// The picture of `property`, cropped to the proportions of `shape`.
     pub(super) fn load(
         &mut self,
         property: &str,
         relative: &str,
+        shape: Option<[f32; 2]>,
         assets: &Assets,
         budget: &mut usize,
         options: Option<&SceneLoadOptions<'_>>,
@@ -349,14 +393,21 @@ impl<'resolved> TextureImports<'resolved> {
                 "host texture binding differs from effective property snapshot",
             ));
         }
-        if let Some(cached) = self.cache.get(property) {
+        let known = self.cache.get(property);
+        if let Some(part) =
+            known.and_then(|import| import.part(Crop::kept(import.whole, shape).extent))
+        {
             // Decode-once snapshot: immutable owned frames remain valid even if
             // the source changes later. No cached descriptor or new I/O is needed.
-            return Ok(cached.clone());
+            return Ok(part.clone());
         }
         let file = resolved.open_import(origin, relative)?;
         super::check_preparation(options, relative)?;
         let stamp = FileStamp::read(&file, relative)?;
+        // All layers of a scene show one state of the file.
+        if known.is_some_and(|import| import.stamp != stamp) {
+            return Err(changed(relative));
+        }
         let len = usize::try_from(stamp.len())
             .map_err(|_| invalid(relative, "encoded import length overflow"))?;
         if len > assets.limits.asset_bytes {
@@ -388,7 +439,7 @@ impl<'resolved> TextureImports<'resolved> {
         limits.decoded_bytes = limits
             .decoded_bytes
             .min(limits.scene_decoded_bytes.saturating_sub(*budget));
-        let image = crate::decode_raw_image(&bytes, relative, limits, &mut || {
+        let (image, whole) = decode_cropped(&bytes, relative, limits, shape, &mut || {
             super::check_preparation(options, relative)
         })?;
         stamp.verify(&file, relative)?;
@@ -410,9 +461,14 @@ impl<'resolved> TextureImports<'resolved> {
                 mip: TextureFilter::Linear,
             },
         );
-        self.cache.insert(property.into(), image.clone());
+        let import = self.cache.entry(property.into()).or_insert(Import {
+            stamp,
+            whole,
+            parts: Vec::new(),
+        });
+        import.parts.push(image.clone());
         if let Some(new_imports) = &mut self.new_imports {
-            new_imports.push(property.into());
+            new_imports.push((property.into(), image.extent()));
         }
         *budget = total;
         Ok(image)
@@ -519,7 +575,14 @@ mod tests {
         let mut imports = TextureImports::new(Some(&f.resolved));
         let mut budget = 0;
         let first = imports
-            .load("picture", "files/image.gif", &assets, &mut budget, None)
+            .load(
+                "picture",
+                "files/image.gif",
+                None,
+                &assets,
+                &mut budget,
+                None,
+            )
             .unwrap();
         assert_eq!(first.frame_count(), 2);
         let charged = first.retained_bytes();
@@ -535,7 +598,14 @@ mod tests {
         // Cached decoded snapshot neither reopens the source nor duplicates pixels.
         std::fs::remove_file(f.root.join("preset/files/image.gif")).unwrap();
         let second = imports
-            .load("picture", "files/image.gif", &assets, &mut budget, None)
+            .load(
+                "picture",
+                "files/image.gif",
+                None,
+                &assets,
+                &mut budget,
+                None,
+            )
             .unwrap();
         assert_eq!(budget, charged);
         assert_eq!(second.frame_count(), 2);
@@ -546,7 +616,7 @@ mod tests {
         let mut imports = TextureImports::new(Some(&f.resolved));
         let mut budget = 0;
         assert!(
-            matches!(imports.load("picture", "files/image.gif", &assets, &mut budget, None),Err(ContentError::Invalid {asset,reason}) if asset=="files/image.gif" && reason.contains("decoded byte limit"))
+            matches!(imports.load("picture", "files/image.gif", None, &assets, &mut budget, None),Err(ContentError::Invalid {asset,reason}) if asset=="files/image.gif" && reason.contains("decoded byte limit"))
         );
         assert_eq!(budget, 0);
         assert!(imports.cache.is_empty());
@@ -566,7 +636,7 @@ mod tests {
             cancel: &cancel,
         };
         assert!(
-            matches!(imports.load("picture","files/image.png",&assets,&mut budget,Some(&options)),Err(ContentError::Invalid{reason,..}) if reason.contains("cancelled"))
+            matches!(imports.load("picture","files/image.png",None,&assets,&mut budget,Some(&options)),Err(ContentError::Invalid{reason,..}) if reason.contains("cancelled"))
         );
         assert_eq!(budget, 0);
         assert!(imports.cache.is_empty());
@@ -576,7 +646,7 @@ mod tests {
             cancel: &(|| false),
         };
         assert!(
-            matches!(imports.load("picture","files/image.png",&assets,&mut budget,Some(&options)),Err(ContentError::Invalid{reason,..}) if reason.contains("deadline"))
+            matches!(imports.load("picture","files/image.png",None,&assets,&mut budget,Some(&options)),Err(ContentError::Invalid{reason,..}) if reason.contains("deadline"))
         );
         let path = f.root.join("preset/files/image.png");
         let file = File::open(&path).unwrap();
@@ -621,6 +691,70 @@ mod tests {
         assert_eq!(budget, 0);
         assert!(imports.cache.is_empty());
     }
+    /// The layer's own picture is cropped to the layer; a picture in another slot is
+    /// whole, and a layer that fails gives back only the part it added.
+    #[test]
+    fn a_base_pass_crops_its_own_picture_and_a_failed_layer_leaves_the_other_part() {
+        let f = Fixture::new();
+        let assets = f.assets(1024);
+        let options = SceneLoadOptions {
+            shader_host: &crate::shader::worker::NoCompileHost,
+            deadline: Instant::now() + Duration::from_secs(30),
+            cancel: &(|| false),
+        };
+        let import = || TextureBinding::Import {
+            property: "picture".into(),
+            relative: "files/image.png".into(),
+        };
+        let plan = BindingPlan {
+            bindings: BTreeMap::from([(0, import()), (1, import())]),
+            asset: "material.json".into(),
+            layer: None,
+        }
+        .cropped_to([10., 10.]);
+        let mut imports = TextureImports::new(Some(&f.resolved));
+        let mut budget = 0;
+        let mut extent = |imports: &mut TextureImports<'_>, slot| {
+            let texture = plan
+                .resolve(
+                    imports,
+                    &assets,
+                    slot,
+                    "files/image.png",
+                    &mut budget,
+                    &options,
+                )
+                .unwrap();
+            let PassTexture::Raw(picture) = texture else {
+                panic!("expected the imported picture");
+            };
+            picture.extent()
+        };
+        assert_eq!(extent(&mut imports, 1), [3, 2]);
+        let committed = imports.begin_image();
+        assert_eq!(extent(&mut imports, 0), [2, 2]);
+        imports.finish_image(committed, false);
+        let kept: Vec<_> = imports.cache["picture"]
+            .parts
+            .iter()
+            .map(RawImageSource::extent)
+            .collect();
+        assert_eq!(kept, [[3, 2]]);
+        // Another part is another decode: it must come from the same file.
+        std::fs::write(f.root.join("preset/files/image.png"), b"other").unwrap();
+        let changed = plan.resolve(
+            &mut imports,
+            &assets,
+            0,
+            "files/image.png",
+            &mut 0,
+            &options,
+        );
+        assert!(
+            matches!(changed, Err(ContentError::Invalid { reason, .. }) if reason.contains("changed"))
+        );
+    }
+
     #[test]
     fn prepared_textures_answer_their_slot_kind_without_reading_the_file_again() {
         let f = Fixture::new();
@@ -705,6 +839,7 @@ mod tests {
         let plan = BindingPlan {
             bindings: BTreeMap::new(),
             asset: "fixture.json".into(),
+            layer: None,
         };
         let options = SceneLoadOptions {
             shader_host: &crate::shader::worker::NoCompileHost,

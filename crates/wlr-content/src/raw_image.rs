@@ -9,7 +9,7 @@ use std::{borrow::Cow, io::Cursor, num::NonZeroU32, time::Duration};
 
 use image::{AnimationDecoder, ImageDecoder, ImageFormat};
 
-use crate::frame_store::{FrameLayout, FrameStoreBuilder, MAX_CYCLE, MAX_FRAMES};
+use crate::frame_store::{FrameLayout, FrameStoreBuilder, MAX_CYCLE, MAX_FRAMES, crop_rows};
 use crate::{
     AnimationRepeat, ContentError, DecodedImage, FrameStore, Limits, invalid, unsupported,
 };
@@ -71,6 +71,51 @@ impl RawImage {
     }
 }
 
+/// The part of a picture that is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Crop {
+    origin: [u32; 2],
+    pub(crate) extent: [u32; 2],
+}
+
+impl Crop {
+    /// The largest middle part of `picture` with the proportions of `shape`, in
+    /// whole pixels. No shape, or one without an area, keeps the whole picture.
+    pub(crate) fn kept(picture: [u32; 2], shape: Option<[f32; 2]>) -> Self {
+        let mut extent = picture;
+        if let Some(shape) =
+            shape.filter(|shape| shape.iter().all(|side| side.is_finite() && *side > 0.))
+        {
+            let [width, height] = picture.map(f64::from);
+            let [across, down] = shape.map(f64::from);
+            let fitted = |side: f64, whole: u32| (side.round() as u32).clamp(1, whole);
+            if width * down > height * across {
+                extent[0] = fitted(height * across / down, picture[0]);
+            } else {
+                extent[1] = fitted(width * down / across, picture[1]);
+            }
+        }
+        Self {
+            origin: [0, 1].map(|axis| (picture[axis] - extent[axis]) / 2),
+            extent,
+        }
+    }
+
+    /// The kept part of the RGBA8 pixels of a `picture` of this extent.
+    fn of<'pixels>(self, picture: [u32; 2], rgba: Cow<'pixels, [u8]>) -> Cow<'pixels, [u8]> {
+        if self.extent == picture {
+            return rgba;
+        }
+        Cow::Owned(crop_rows(
+            &rgba,
+            picture[0] as usize * 4,
+            self.origin.map(|side| side as usize),
+            self.extent.map(|side| side as usize),
+            4,
+        ))
+    }
+}
+
 /// Decodes authorized bytes by magic, independently of the diagnostic filename.
 ///
 /// Supports PNG, JPEG, GIF and static WebP. APNG, animated WebP and GIF plain-text
@@ -97,6 +142,22 @@ pub fn decode_raw_image(
     limits: Limits,
     checkpoint: &mut impl FnMut() -> Result<(), ContentError>,
 ) -> Result<RawImage, ContentError> {
+    decode_cropped(data, asset, limits, None, checkpoint).map(|(image, _)| image)
+}
+
+/// [`decode_raw_image`] keeping only the middle of every frame with the
+/// proportions of `shape` ([`Crop::kept`]). Also returns the extent of the
+/// whole picture.
+///
+/// # Errors
+/// As [`decode_raw_image`], whose budgets hold for the whole picture.
+pub(crate) fn decode_cropped(
+    data: &[u8],
+    asset: &str,
+    limits: Limits,
+    shape: Option<[f32; 2]>,
+    checkpoint: &mut impl FnMut() -> Result<(), ContentError>,
+) -> Result<(RawImage, [u32; 2]), ContentError> {
     let _trace = crate::load_trace::span(crate::load_trace::Phase::TextureDecode);
     checkpoint()?;
     if data.len() > limits.asset_bytes {
@@ -108,7 +169,9 @@ pub fn decode_raw_image(
     if format == ImageFormat::Gif {
         let metadata = gif_metadata(data, asset, limits, checkpoint)?;
         checkpoint()?;
-        return decode_gif(data, asset, limits, metadata, checkpoint);
+        let extent = metadata.extent;
+        let image = decode_gif(data, asset, limits, metadata, shape, checkpoint)?;
+        return Ok((image, extent));
     }
     let extent = match format {
         ImageFormat::Png => png_extent(data, asset, checkpoint)?,
@@ -146,11 +209,13 @@ pub fn decode_raw_image(
         ));
     }
     checkpoint()?;
-    Ok(RawImage::Static(DecodedImage {
-        width: extent[0],
-        height: extent[1],
-        rgba,
-    }))
+    let crop = Crop::kept(extent, shape);
+    let image = RawImage::Static(DecodedImage {
+        width: crop.extent[0],
+        height: crop.extent[1],
+        rgba: crop.of(extent, Cow::Owned(rgba)).into_owned(),
+    });
+    Ok((image, extent))
 }
 
 fn decoder_limits(limits: Limits) -> image::Limits {
@@ -511,12 +576,14 @@ fn decode_gif(
     asset: &str,
     limits: Limits,
     metadata: GifMetadata,
+    shape: Option<[f32; 2]>,
     checkpoint: &mut impl FnMut() -> Result<(), ContentError>,
 ) -> Result<RawImage, ContentError> {
     let canvas = canvas_bytes(metadata.extent, asset, limits)?;
     let scratch = scratch_bytes(canvas, asset)?;
+    let crop = Crop::kept(metadata.extent, shape);
     let frames = FrameStoreBuilder::new(
-        FrameLayout::rgba(metadata.extent),
+        FrameLayout::rgba(crop.extent),
         metadata.delays.len(),
         limits.decoded_bytes.min(limits.scene_decoded_bytes),
         asset,
@@ -559,7 +626,12 @@ fn decode_gif(
                 "GIF decoder did not return the complete canvas",
             ));
         }
-        frames.set(index, buffer.as_raw(), [0; 2], scratch)?;
+        let level = crop.of(metadata.extent, Cow::Borrowed(buffer.as_raw()));
+        let copied = match &level {
+            Cow::Borrowed(_) => 0,
+            Cow::Owned(level) => level.len(),
+        };
+        frames.set(index, &level, [0; 2], scratch + copied)?;
     }
     checkpoint()?;
     // Even an EOF/overcount probe can allocate a compositor canvas/frame.

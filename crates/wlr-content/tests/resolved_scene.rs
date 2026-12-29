@@ -290,9 +290,10 @@ fn active_empty_keeps_exact_original_but_null_traversal_and_symlink_refuse() {
     )
     .unwrap();
     let scene = load_scene_from_resolved(&resolved, None).unwrap();
+    // The square layer shows the square middle of the 3x2 picture.
     assert_eq!(
         imported(&scene).frame_at(Duration::ZERO).rgba,
-        outside_color.repeat(6)
+        outside_color.repeat(4)
     );
 
     let traversal = f.preset(
@@ -319,6 +320,118 @@ fn active_empty_keeps_exact_original_but_null_traversal_and_symlink_refuse() {
         resolve_project(&root, &BTreeMap::from([("base".into(), f.base.clone())])).unwrap();
     assert!(
         matches!(load_scene_from_resolved(&resolved, None), Err(ContentError::Invalid {asset,reason}) if asset=="files/link.png" && reason=="symlink or traversal leaves permitted asset namespace")
+    );
+}
+
+/// Four 64x32 bars, left to right.
+const BARS: [[u8; 4]; 4] = [
+    [255, 0, 0, 255],
+    [0, 255, 0, 255],
+    [0, 0, 255, 255],
+    [255, 255, 0, 255],
+];
+
+fn strip(bars: [[u8; 4]; 4]) -> image::RgbaImage {
+    image::RgbaImage::from_fn(256, 32, |x, _| image::Rgba(bars[x as usize / 64]))
+}
+
+/// One row repeated: the left half of a 64x32 picture in one colour, the right in another.
+fn halves(left: [u8; 4], right: [u8; 4]) -> Vec<u8> {
+    [left.repeat(32), right.repeat(32)].concat().repeat(32)
+}
+
+/// Layers of the given sizes that all show the picture of the person.
+fn picture_layers(f: &Fixture, sizes: &[[u32; 2]]) {
+    bind_picture(f);
+    let objects: Vec<_> = sizes
+        .iter()
+        .map(|size| json!({"image":"models/image.json","size":size}))
+        .collect();
+    let scene =
+        json!({"general":{"orthogonalprojection":{"width":64,"height":32}},"objects":objects});
+    f.write("scene.json", &serde_json::to_vec(&scene).unwrap());
+}
+
+fn show(f: &Fixture, name: &str, bytes: &[u8]) -> wlr_content::Scene {
+    let root = f.preset(name, "base", json!({"picture":format!("files/{name}")}));
+    std::fs::create_dir(root.join("files")).unwrap();
+    std::fs::write(root.join("files").join(name), bytes).unwrap();
+    let resolved =
+        resolve_project(&root, &BTreeMap::from([("base".into(), f.base.clone())])).unwrap();
+    load_scene_from_resolved(&resolved, None).unwrap()
+}
+
+fn encoded(picture: &image::RgbaImage) -> Vec<u8> {
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    picture
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+    bytes.into_inner()
+}
+
+fn layer_picture(scene: &wlr_content::Scene, index: usize) -> &wlr_content::RawImageSource {
+    match &scene.images[index].source {
+        wlr_content::ImageSource::Raw(image) => image,
+        _ => panic!("expected the picture of the person"),
+    }
+}
+
+/// Wallpaper Engine crops the picture a person picks to the shape of the layer.
+#[test]
+fn a_picked_picture_fills_the_layer_by_its_middle_instead_of_being_squeezed() {
+    let f = Fixture::new();
+    picture_layers(&f, &[[64, 32]]);
+    let scene = show(&f, "strip.png", &encoded(&strip(BARS)));
+    let picture = layer_picture(&scene, 0);
+    assert_eq!(picture.extent(), [64, 32]);
+    assert_eq!(
+        picture.frame_at(Duration::ZERO).rgba,
+        halves(BARS[1], BARS[2])
+    );
+    assert_eq!(scene.images[0].size, [64., 32.]);
+}
+
+#[test]
+fn every_frame_of_a_picked_gif_is_cropped_like_a_still_picture() {
+    let f = Fixture::new();
+    picture_layers(&f, &[[64, 32]]);
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
+        let [a, b, c, d] = BARS;
+        for bars in [[a, b, c, d], [c, a, d, b]] {
+            let delay = image::Delay::from_numer_denom_ms(100, 1);
+            encoder
+                .encode_frame(image::Frame::from_parts(strip(bars), 0, 0, delay))
+                .unwrap();
+        }
+    }
+    let scene = show(&f, "strip.gif", &bytes);
+    let picture = layer_picture(&scene, 0);
+    assert_eq!(picture.extent(), [64, 32]);
+    for (time, left, right) in [(0, BARS[1], BARS[2]), (100, BARS[0], BARS[3])] {
+        let shown = picture.frame_at(Duration::from_millis(time));
+        assert_eq!(shown.rgba, halves(left, right), "at {time} ms");
+    }
+}
+
+#[test]
+fn layers_of_one_shape_share_a_picture_and_another_shape_gets_its_own_part() {
+    let f = Fixture::new();
+    picture_layers(&f, &[[64, 32], [128, 64], [32, 32], [256, 32]]);
+    let source = strip(BARS);
+    let scene = show(&f, "strip.png", &encoded(&source));
+    let extents = [0, 1, 2, 3].map(|index| layer_picture(&scene, index).extent());
+    assert_eq!(extents, [[64, 32], [64, 32], [32, 32], [256, 32]]);
+    assert!(std::ptr::eq(
+        layer_picture(&scene, 0).image(),
+        layer_picture(&scene, 1).image()
+    ));
+    let whole = layer_picture(&scene, 3).frame_at(Duration::ZERO);
+    assert_eq!(
+        whole.rgba,
+        source.into_raw(),
+        "a picture of the layer's shape is whole"
     );
 }
 
@@ -353,11 +466,12 @@ fn active_gif_retains_all_frames_and_each_output_can_sample_its_active_time() {
     assert_eq!(raw.frame_count(), 2);
     assert_eq!(
         raw.frame_at(Duration::ZERO).rgba,
-        [31, 47, 59, 255].repeat(6)
+        [31, 47, 59, 255].repeat(4),
+        "the square layer shows the square middle of the 3x2 picture"
     );
     assert_eq!(
         raw.frame_at(Duration::from_millis(20)).rgba,
-        [101, 113, 127, 255].repeat(6)
+        [101, 113, 127, 255].repeat(4)
     );
     assert_eq!(raw.frame_index(Duration::from_millis(40)), 0);
 }

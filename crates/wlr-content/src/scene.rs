@@ -1619,7 +1619,8 @@ impl ImageObject<'_> {
                 let base =
                     input::load_base_with_imports(assets, &stamp, &pass, &bindings, props, options)
                         .map_err(|error| unsupported(material_name, error.to_string()))?;
-                let plan = imports::BindingPlan::base(stamp.path, bindings);
+                let plan = imports::BindingPlan::base(stamp.path, bindings)
+                    .cropped_to(extent.map(|side| side as f32));
                 let mut base = crate::shader::pass::load_base_with_scene_snapshot(
                     base,
                     options,
@@ -1705,12 +1706,14 @@ impl ImageObject<'_> {
                 let plan = imports::BindingPlan::base(stamp.path, bindings);
                 match plan.binding(0)? {
                     crate::shader::input::TextureBinding::Import { property, relative } => {
-                        let image = imports.load(property, relative, assets, budget, options)?;
-                        let extent = image.extent();
-                        let sampling = image.sampling();
                         // Canvas dimensions describe samples, not authored quad geometry.
                         // No original TEX is read just to infer size or sampler flags.
                         let default_size = raw_quad_size(object, &model, props, name)?;
+                        let shape = Some(default_size);
+                        let image =
+                            imports.load(property, relative, shape, assets, budget, options)?;
+                        let extent = image.extent();
+                        let sampling = image.sampling();
                         (
                             crate::ImageSource::Raw(image),
                             default_size,
@@ -3369,8 +3372,8 @@ fn raw_quad_size(
     asset: &str,
 ) -> Result<[f32; 2], ContentError> {
     if object.get("size").is_some() {
-        return Ok([1.; 2]);
-    } // Resolved by the existing object-size path below.
+        return vector(object.get("size"), [0.; 2], props, asset);
+    }
     if model.get("width").is_none() || model.get("height").is_none() {
         return Err(unsupported(
             asset,
@@ -3450,7 +3453,7 @@ fn slot_zero_extent(
             name
         }
         Some(TextureBinding::Import { property, relative }) => {
-            let image = imports.load(property, relative, assets, budget, options)?;
+            let image = imports.load(property, relative, None, assets, budget, options)?;
             return Ok(Some(image.extent()));
         }
         _ => return Ok(None),
