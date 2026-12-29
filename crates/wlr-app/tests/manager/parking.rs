@@ -304,6 +304,7 @@ fn a_parked_process_sleeps_and_shows_the_new_request_through_the_ordinary_path()
             fps_mode: wlr_platform::FpsMode::Cap,
             stop: control.stop_token(),
             hold: control.surface_hold(),
+            compositor_ipc: None,
         };
         std::thread::spawn(move || {
             let factory = |_, _| -> Result<_, wlr_platform::FactoryError<std::io::Error>> {

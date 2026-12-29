@@ -7565,47 +7565,17 @@ fn pointer_unavailable(event: &Value) -> Result<Option<String>> {
     Ok(Some(reason.to_owned()))
 }
 
-/// Keeps the latest X11 desktop profile of a worker; a worker waiting for its
+/// Keeps the latest desktop profile of a worker; a worker waiting for its
 /// output has no background window and so no profile.
 fn record_desktop_stacking(worker: &mut Worker, event: &Value) -> Result<()> {
     match event["event"].as_str() {
-        Some("desktop-stacking") => worker.desktop_stacking = Some(desktop_stacking(event)?),
+        Some("desktop-stacking") => {
+            worker.desktop_stacking = Some(crate::manager::desktop_stacking_from(event)?)
+        }
         Some("waiting-for-output") => worker.desktop_stacking = None,
         _ => {}
     }
     Ok(())
-}
-
-/// The status value (`outputs[].desktop`, diagnostics `desktop_stacking`)
-/// of a `desktop-stacking` event. The worker writes it from the same protocol
-/// types (`manager::desktop_stacking_status`), so the codes are decoded by
-/// the protocol itself. The number of warnings is bounded so status stays small.
-fn desktop_stacking(event: &Value) -> Result<wlr_control::protocol::DesktopStacking> {
-    /// More warnings than any profile has (three known codes today).
-    const MAX_WARNINGS: usize = 8;
-    let manager = &event["manager"];
-    ensure!(
-        manager.is_null() || manager.is_string(),
-        "desktop manager must be a code or null"
-    );
-    ensure!(
-        event["rule"].is_string(),
-        "desktop stacking rule must be a code"
-    );
-    ensure!(
-        event["held"].is_boolean(),
-        "desktop stacking held must be a boolean"
-    );
-    ensure!(
-        event["warnings"].as_array().is_some_and(|warnings| {
-            warnings.len() <= MAX_WARNINGS && warnings.iter().all(Value::is_string)
-        }),
-        "desktop stacking warnings must be at most {MAX_WARNINGS} codes"
-    );
-    Ok(serde_json::from_value(
-        json!({"manager":manager,"rule":event["rule"],
-        "held":event["held"],"warnings":event["warnings"]}),
-    )?)
 }
 
 fn record_visual_withdrawal(worker: &mut Worker, event: &Value) -> bool {
@@ -8068,7 +8038,8 @@ mod latency_tests;
 
 #[cfg(test)]
 mod pointer_event_tests {
-    use super::{desktop_stacking, pointer_unavailable};
+    use super::pointer_unavailable;
+    use crate::manager::desktop_stacking_from as desktop_stacking;
     use serde_json::json;
 
     #[test]
@@ -8149,6 +8120,7 @@ mod pointer_event_tests {
             (StackingRule::BelowManager, "below-manager"),
             (StackingRule::AboveManager, "above-manager"),
             (StackingRule::Bottom, "bottom"),
+            (StackingRule::AboveBackgrounds, "above-backgrounds"),
         ] {
             assert_eq!(status(None, rule, true, false)["rule"], code);
         }

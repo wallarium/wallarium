@@ -1398,6 +1398,9 @@ msgstr "Рабочий стол X11: {}, обои над его окном"
 msgid "X11 desktop: {}, wallpaper at the bottom of the window stack"
 msgstr "Рабочий стол X11: {}, обои внизу стопки окон"
 
+msgid "Wallpaper above the backgrounds of other programs"
+msgstr "Обои поверх фонов других программ"
+
 msgid "KDE Plasma, wallpaper under the desktop icons"
 msgstr "KDE Plasma, обои под значками рабочего стола"
 
@@ -1412,6 +1415,15 @@ msgstr "Обои закрывают окно рабочего стола дру�
 
 msgid "The wallpaper cannot keep its place among windows"
 msgstr "Обоям не удаётся удержать место среди окон"
+
+msgid "Another program's background hides the wallpaper"
+msgstr "Обои закрыты фоном другой программы"
+
+msgid "You see the background of your desktop shell or of another program instead of the wallpaper. Wallarium keeps going back on top, but that program covers it again."
+msgstr "Вместо обоев виден фон оболочки рабочего стола или другой программы. Wallarium поднимает обои обратно, но та программа снова их закрывает."
+
+msgid "Turn off the background in the settings of your shell, or close the other wallpaper program. The wallpaper then comes back by itself within a minute."
+msgstr "Отключите фон в настройках оболочки или закройте другую программу для обоев. Обои вернутся сами, не позже чем через минуту."
 
 msgid "{} draws an opaque desktop, so the wallpaper stands above its window, or it would not be seen."
 msgstr "{} рисует непрозрачный рабочий стол, поэтому обои встают над его окном, иначе их не было бы видно."
@@ -1445,6 +1457,9 @@ msgstr "Иконки перекрыты"
 
 msgid "Desktop window covered"
 msgstr "Окно стола перекрыто"
+
+msgid "Wallpaper hidden"
+msgstr "Обои закрыты"
 
 msgid "Window order"
 msgstr "Порядок окон"

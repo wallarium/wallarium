@@ -302,6 +302,7 @@ impl<'start> Group<'start> {
                 (Control::Independent, Some(control)) => control.surface_hold(),
                 _ => wlr_platform::SurfaceHold::default(),
             },
+            compositor_ipc: crate::manager_runtime::desktop_signals::compositor_ipc(),
         };
         let attach = |target, size, clock| {
             self.attach(index, target, size, clock).map_err(|error| {

@@ -12,56 +12,29 @@
 //! keeps it open, so each request is bounded in time and size and its
 //! connection closed right after the reply.
 use std::{
-    io::{ErrorKind, Read, Write},
+    io::{ErrorKind, Read},
     os::unix::net::UnixStream,
     path::Path,
-    time::{Duration, Instant},
 };
 
 use serde_json::Value;
 
 use super::DesktopError;
 use super::coverage::{OutputView, rect};
+use super::ipc::{EventNames, LastRequest};
+use super::layers::LayerSurface;
 use super::snapshot::{Desktop, MAX_OUTPUTS, MAX_WINDOWS, Sink, valid_output};
 
 /// Largest `j/clients` reply accepted (about 1.5 KiB per window).
 pub(crate) const MAX_CLIENTS_REPLY: usize = 8 << 20;
 /// Largest `j/monitors` reply accepted.
 pub(crate) const MAX_MONITORS_REPLY: usize = 1 << 20;
-/// Event names are short ASCII words; a longer one is not a known event.
-const MAX_EVENT_NAME: usize = 64;
-/// One request may take this long before the session fails.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+/// Largest `j/layers` reply accepted.
+const MAX_LAYERS_REPLY: usize = 1 << 20;
 
-/// Splits the event stream into event names. Only the name before `>>` is
-/// kept (at most [`MAX_EVENT_NAME`] bytes); the data, which can carry a
-/// window title of any length, is skipped without buffering.
-#[derive(Default)]
-pub(crate) struct Lines {
-    name: Vec<u8>,
-    skipping: bool,
-    overlong: bool,
-}
-impl Lines {
-    pub(crate) fn feed(&mut self, bytes: &[u8], mut sink: impl FnMut(&[u8])) {
-        for &byte in bytes {
-            match byte {
-                b'\n' => {
-                    sink(if self.overlong { b"" } else { &self.name });
-                    self.name.clear();
-                    self.skipping = false;
-                    self.overlong = false;
-                }
-                _ if self.skipping => {}
-                b'>' => self.skipping = true,
-                _ if self.name.len() == MAX_EVENT_NAME => {
-                    self.overlong = true;
-                    self.skipping = true;
-                }
-                _ => self.name.push(byte),
-            }
-        }
-    }
+/// The names in the event stream: a line is `NAME>>DATA`.
+pub(crate) fn event_names() -> EventNames {
+    EventNames::until(b'>')
 }
 
 /// Whether an event can change which windows cover an output, so the
@@ -227,36 +200,64 @@ fn request(
     limit: usize,
     stop: &UnixStream,
 ) -> Result<Option<Vec<u8>>, DesktopError> {
-    let mut stream =
-        super::ipc::connect_owned(&directory.join(".socket.sock"), "Hyprland request socket")?;
-    stream.write_all(command)?;
-    let deadline = Instant::now() + REQUEST_TIMEOUT;
-    let mut reply = Vec::new();
-    let mut chunk = vec![0u8; 65536];
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(DesktopError::Message("Hyprland request timed out".into()));
-        }
-        if !super::ipc::wait(stop, Some(&stream), Some(left))? {
-            return Ok(None);
-        }
-        match stream.read(&mut chunk) {
-            // Hyprland closes the connection after the reply.
-            Ok(0) => return Ok(Some(reply)),
-            Ok(count) => {
-                if reply.len() + count > limit {
-                    return Err(DesktopError::Message(
-                        format!("Hyprland reply exceeds {limit} bytes").into(),
-                    ));
-                }
-                reply.extend_from_slice(&chunk[..count]);
-            }
-            Err(error)
-                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
+    super::ipc::request(
+        &directory.join(".socket.sock"),
+        "Hyprland request socket",
+        command,
+        LastRequest::Implied,
+        limit,
+        stop,
+    )
+}
+
+/// Connects to the event stream.
+pub(crate) fn connect_events(directory: &Path) -> Result<UnixStream, DesktopError> {
+    super::ipc::connect_owned(&directory.join(".socket2.sock"), "Hyprland event socket")
+}
+
+/// Whether an event says that a layer surface came or went.
+pub(crate) fn changes_layers(name: &[u8]) -> bool {
+    matches!(name, b"openlayer" | b"closelayer")
+}
+
+/// The surfaces of the background layer of `output`, bottom to top; `None`
+/// once `stop` is shut down.
+pub(crate) fn background_layer(
+    directory: &Path,
+    output: &str,
+    stop: &UnixStream,
+) -> Result<Option<Vec<LayerSurface>>, DesktopError> {
+    let Some(reply) = request(directory, b"j/layers", MAX_LAYERS_REPLY, stop)? else {
+        return Ok(None);
+    };
+    parse_layers(&serde_json::from_slice(&reply)?, output).map(Some)
+}
+
+/// The background layer in a `j/layers` reply. An output it does not name has
+/// no layers.
+fn parse_layers(reply: &Value, output: &str) -> Result<Vec<LayerSurface>, DesktopError> {
+    // Layer 0 of the protocol is the background.
+    let Some(layer) = reply[output]["levels"]["0"].as_array() else {
+        return Ok(Vec::new());
+    };
+    layer
+        .iter()
+        .map(|surface| {
+            let number = |key: &str| surface[key].as_f64();
+            let area = number("x")
+                .zip(number("y"))
+                .zip(number("w").zip(number("h")))
+                .and_then(|((x, y), (w, h))| rect(x, y, w, h));
+            surface["namespace"]
+                .as_str()
+                .zip(area)
+                .map(|(namespace, area)| LayerSurface {
+                    namespace: namespace.to_owned(),
+                    area: Some(area),
+                })
+                .ok_or_else(|| DesktopError::Message("Hyprland layer malformed".into()))
+        })
+        .collect()
 }
 
 /// Asks for monitors and clients; the outer `None` means stopped.
@@ -285,9 +286,8 @@ pub(crate) fn session(
     stop: &UnixStream,
     sink: &mut Sink<'_>,
 ) -> Result<bool, DesktopError> {
-    let mut events =
-        super::ipc::connect_owned(&directory.join(".socket2.sock"), "Hyprland event socket")?;
-    let mut lines = Lines::default();
+    let mut events = connect_events(directory)?;
+    let mut lines = event_names();
     let mut refresh = true;
     let mut chunk = vec![0u8; 65536];
     loop {

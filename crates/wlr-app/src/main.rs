@@ -1383,6 +1383,7 @@ fn run_wallpaper_group(
             pointer_policy,
             stop: wlr_platform::StopToken::default(),
             hold: wlr_platform::SurfaceHold::default(),
+            compositor_ipc: crate::manager_runtime::desktop_signals::compositor_ipc(),
         };
         let _termination = if let Some(control) = &management {
             options.stop = control.stop_token();

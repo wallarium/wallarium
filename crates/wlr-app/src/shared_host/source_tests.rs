@@ -2037,6 +2037,7 @@ mod gpu {
                 fps_mode: FpsMode::Cap,
                 stop,
                 hold: wlr_platform::SurfaceHold::default(),
+                compositor_ipc: None,
             },
             display,
             |_, _| Ok::<_, FactoryError<RenderError>>(output.take().expect("one factory call")),

@@ -68,6 +68,7 @@ fn client() {
         fps_mode: FpsMode::default(),
         stop: stop.clone(),
         hold: SurfaceHold::default(),
+        compositor_ipc: None,
     };
     let report = run_inner(
         options,

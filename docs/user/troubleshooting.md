@@ -64,6 +64,17 @@ in the graphics driver. Only restarting the computer ends that.
 
 ### Another background is in the way
 
+On Hyprland, niri and sway Wallarium goes back above the background of a desktop shell that starts or restarts after it.
+
+If the shell keeps putting its background back, Wallarium tries less and less often, down to once a minute. On Hyprland and niri the window then says
+**Another program's background hides the wallpaper** on the card of that monitor. Turn off the background in the settings of your shell, or close the other
+wallpaper program: the wallpaper comes back by itself within a minute.
+
+**On niri** a wallpaper that does not move can stay hidden while the desktop is empty. Open any window and it comes back.
+
+A widget that fills the whole screen and belongs above the wallpaper has to be on the `bottom` layer, not on `background`. On niri and sway this goes for small
+widgets too.
+
 Close other wallpaper programs: `swaybg`, `hyprpaper`, `swww`, Waywallen, linux-wallpaperengine. They draw in the same place.
 
 **In Dux Modular Shell (DMS),** turn off its own wallpaper: the switch is **Use external manager** in the DMS settings, and the Wallarium plugin offers it too.

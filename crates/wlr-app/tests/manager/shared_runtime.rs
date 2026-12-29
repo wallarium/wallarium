@@ -208,6 +208,7 @@ impl RuntimeFixture {
                     activation: None,
                     applied_interval: None,
                     frame_stats: None,
+                    desktop_stacking: None,
                     doubt: None,
                 }
             })
@@ -1760,6 +1761,7 @@ fn shared_history_is_bounded_to_latest_eight_unique_completed_generations() {
             activation: None,
             applied_interval: None,
             frame_stats: None,
+            desktop_stacking: None,
             doubt: None,
         });
     }
@@ -3485,6 +3487,7 @@ fn restarting_group(
                 activation: None,
                 applied_interval: None,
                 frame_stats: None,
+                desktop_stacking: None,
                 doubt: None,
             }
         })
@@ -6244,6 +6247,77 @@ fn shared_runtime_member_frame_stats_reach_only_that_output() {
     let deadline = Instant::now() + Duration::from_secs(2);
     while fixture.group.as_ref().unwrap().members[0]
         .frame_stats
+        .is_some()
+    {
+        assert!(Instant::now() < deadline, "unbound event not observed");
+        fixture.advance().unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Another background that covers the wallpaper on one output of a Shared
+/// process is named in that output's status only, and forgotten with the
+/// member's surface.
+#[test]
+fn shared_runtime_member_desktop_stacking_reaches_only_that_output() {
+    let mut fixture = RuntimeFixture::new();
+    fixture.bind_and_prepare(0);
+    let group = fixture.group.as_ref().unwrap();
+    let root = group.worker.ticket.request;
+    let address = group.members[0].expected.address.clone();
+    let stacking = crate::manager::desktop_stacking_status(wlr_platform::DesktopStacking {
+        manager: None,
+        rule: wlr_platform::StackingRule::AboveBackgrounds,
+        held: false,
+        budget_spent: true,
+    });
+    let message = Message::Member {
+        address: address.clone(),
+        event: MemberEvent::DesktopStacking(stacking.clone()),
+    };
+    let message: Value = serde_json::from_slice(&message.encode().unwrap()).unwrap();
+    send(
+        &mut fixture.peer,
+        &json!({"event":"shared-member","request":root,"message":message}),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while fixture.group.as_ref().unwrap().members[0]
+        .desktop_stacking
+        .is_none()
+    {
+        assert!(Instant::now() < deadline, "desktop stacking not observed");
+        fixture.advance().unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let group = fixture.group.take().unwrap();
+    assert_eq!(group.members[1].desktop_stacking, None, "sibling untouched");
+    fixture.base.server.groups.insert("desk".into(), group);
+    let status = fixture
+        .base
+        .server
+        .wire_status(&mut super::super::control::WireCache::default());
+    let output = |name: &str| {
+        status
+            .outputs
+            .iter()
+            .find(|output| output.name == name)
+            .unwrap()
+    };
+    assert_eq!(output("A").desktop, Some(stacking));
+    assert_eq!(output("B").desktop, None);
+    fixture.group = fixture.base.server.groups.remove("desk");
+
+    send(
+        &mut fixture.peer,
+        &json!({"event":"shared-member-unbound","request":root,"output":address.output,
+            "member_request":address.ticket.request,
+            "member_connection":address.ticket.connection}),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while fixture.group.as_ref().unwrap().members[0]
+        .desktop_stacking
         .is_some()
     {
         assert!(Instant::now() < deadline, "unbound event not observed");

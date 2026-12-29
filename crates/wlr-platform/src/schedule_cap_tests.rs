@@ -18,6 +18,7 @@ fn options(max_fps: u32, fps_mode: FpsMode) -> RunOptions {
         fps_mode,
         stop: StopToken::default(),
         hold: crate::SurfaceHold::default(),
+        compositor_ipc: None,
     }
 }
 

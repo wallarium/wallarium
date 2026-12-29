@@ -1,7 +1,8 @@
 // The desktop profile (X11, KDE Plasma) of a monitor (`outputs[].desktop`, platform commit db693b34):
 // notices in the monitor card, a badge on the map and a quiet line naming the
 // desktop manager. Codes come from src/desktop_warning.rs; absent profile
-// (other Wayland desktops, not reported yet) — `present` false, nothing is shown.
+// (not reported yet; other Wayland desktops as long as no other background gets
+// in the way) — `present` false, nothing is shown.
 
 import { Reveal } from "notice.slint";
 import { Theme } from "theme.slint";
@@ -9,8 +10,10 @@ import { Callout, DetailsLink, Icon, Notice } from "widgets.slint";
 
 // manager: -1 none, 0 nemo-desktop, 1 xfdesktop, 2 caja, 3 unknown program,
 // 4 Plasma.
-// rule: 0 below the manager, 1 above it, 2 bottom of the stack.
-// notices: 0 icons hidden, 1 unknown desktop manager, 2 stacking not held.
+// rule: 0 below the manager, 1 above it, 2 bottom of the stack, 3 above the
+// backgrounds of other programs (Wayland).
+// notices: 0 icons hidden, 1 unknown desktop manager, 2 stacking not held,
+// 3 covered by the background of another program (Wayland).
 // codes: the profile as codes, for "Details".
 export struct DesktopInfo {
     present: bool,
@@ -40,6 +43,7 @@ export global DesktopText {
         if d.rule == 0 { return @tr("X11 desktop: {}, wallpaper under its icons", DesktopText.manager(d.manager)); }
         if d.rule == 1 { return @tr("X11 desktop: {}, wallpaper above its window", DesktopText.manager(d.manager)); }
         if d.rule == 2 { return @tr("X11 desktop: {}, wallpaper at the bottom of the window stack", DesktopText.manager(d.manager)); }
+        if d.rule == 3 { return @tr("Wallpaper above the backgrounds of other programs"); }
         return "";
     }
 
@@ -47,6 +51,7 @@ export global DesktopText {
         if notice == 0 { return @tr("Desktop icons are covered by the wallpaper"); }
         if notice == 1 { return @tr("The wallpaper covers another program's desktop window"); }
         if notice == 2 { return @tr("The wallpaper cannot keep its place among windows"); }
+        if notice == 3 { return @tr("Another program's background hides the wallpaper"); }
         return "";
     }
 
@@ -59,6 +64,7 @@ export global DesktopText {
         }
         if notice == 1 { return @tr("This monitor has a desktop window of a program the engine does not know (it usually draws icons). The wallpaper stands above it, or it would not be seen."); }
         if notice == 2 { return @tr("The program that controls windows or another wallpaper program keeps changing the window order. The engine has stopped correcting this for now, so the wallpaper may be hidden or cover the desktop icons."); }
+        if notice == 3 { return @tr("You see the background of your desktop shell or of another program instead of the wallpaper. Wallarium keeps going back on top, but that program covers it again."); }
         return "";
     }
 
@@ -67,6 +73,7 @@ export global DesktopText {
         if notice == 0 { return @tr("If you need the icons on this monitor, remove the wallpaper from it. The engine does not change or stop other programs."); }
         if notice == 1 { return @tr("If that window shows something you need, remove the wallpaper from this monitor or close that program."); }
         if notice == 2 { return @tr("Close the other wallpaper program if one is running. The order is checked again on every change of windows."); }
+        if notice == 3 { return @tr("Turn off the background in the settings of your shell, or close the other wallpaper program. The wallpaper then comes back by itself within a minute."); }
         return "";
     }
 
@@ -75,6 +82,7 @@ export global DesktopText {
         if notice == 0 { return @tr("Icons covered"); }
         if notice == 1 { return @tr("Desktop window covered"); }
         if notice == 2 { return @tr("Window order"); }
+        if notice == 3 { return @tr("Wallpaper hidden"); }
         return "";
     }
 }

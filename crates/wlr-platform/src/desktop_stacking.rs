@@ -1,7 +1,7 @@
 //! Desktop profile: which desktop manager draws the desktop window (icons)
 //! and where the background window stands relative to it. The rules here are
-//! those of an X11 session; under KWin `desktop::PlasmaDesktop` decides and
-//! reports the same profile.
+//! those of an X11 session; under KWin `desktop::PlasmaDesktop` decides and on
+//! other layer-shell compositors `layer_order`; they report the same profile.
 //!
 //! Cinnamon's `nemo-desktop` draws a transparent desktop window, so the
 //! background goes right below it and the icons stay visible. `xfdesktop`
@@ -58,6 +58,9 @@ pub enum StackingRule {
     /// No desktop manager window on this output: the window manager keeps
     /// the `DESKTOP` window at the bottom by itself.
     Bottom,
+    /// Above the backgrounds other programs draw in the same layer
+    /// (layer-shell compositors, `layer_order`).
+    AboveBackgrounds,
 }
 
 /// A visible consequence of the stacking the user should know about.
@@ -84,7 +87,8 @@ pub struct DesktopStacking {
     /// Whether the current stacking order satisfies the rule (a fact about
     /// the order, briefly `false` while a restack is on its way).
     pub held: bool,
-    /// The rule is broken and no restack is left in the budget
+    /// The rule is broken and is not corrected for now: no restack is left in
+    /// the budget, or `layer_order` waits before the next raise
     /// ([`StackingWarning::StackingNotHeld`]); always `false` while held.
     pub budget_spent: bool,
 }

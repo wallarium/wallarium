@@ -45,6 +45,8 @@ mod frame_stats;
 #[cfg(target_os = "linux")]
 mod gnome;
 mod idle;
+#[cfg(target_os = "linux")]
+mod layer_order;
 // Main-thread release of the AppKit window, portable so it is tested on
 // every OS (decision `platform/macos-target-release-never-waits`).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]

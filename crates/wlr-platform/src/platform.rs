@@ -350,6 +350,9 @@ pub struct RunOptions {
     pub stop: StopToken,
     /// Keeps the native surface withdrawn while held ([`SurfaceHold`]).
     pub hold: SurfaceHold,
+    /// The compositor's own IPC, where the session has one: a background asks it
+    /// which other backgrounds are above it. Only Wayland uses it.
+    pub compositor_ipc: Option<crate::desktop::LayoutEndpoint>,
 }
 
 pub use wlr_control::fps::{FpsMode, RefreshDivisor};
@@ -587,6 +590,20 @@ pub trait Presenter {
     /// Delivery failure terminates the run; full shutdown remains independently required.
     fn visual_withdrawn(&mut self, _receipt: VisualWithdrawalReceipt) -> Result<(), Self::Error> {
         Ok(())
+    }
+    /// Moves the presentation to another native surface of the same visual: the
+    /// output, the size and the visual identity stay, and so do the source and
+    /// every receipt. [`Self::resize`] follows and configures it, then a frame
+    /// is due. The old surface keeps its last picture until that frame is drawn.
+    ///
+    /// Only asked of a presenter whose [`Self::presentation_allowed`] is true,
+    /// where a compositor orders surfaces by age (decision
+    /// `platform/layer-order-held-by-display-process`). False: this presenter
+    /// cannot move and goes on with the old surface.
+    /// # Errors
+    /// Failure terminates the run.
+    fn replace_surface(&mut self, _target: Arc<NativeTarget>) -> Result<bool, Self::Error> {
+        Ok(false)
     }
     /// Allows native presentation while source updates continue independently.
     ///

@@ -871,6 +871,26 @@ impl Control {
             event: MemberEvent::FrameStats(stats),
         })
     }
+    /// Reports where the wallpaper stands on this member's output.
+    pub(crate) fn desktop_stacking(
+        &self,
+        index: usize,
+        stacking: wlr_platform::DesktopStacking,
+    ) -> Result<()> {
+        let member = self
+            .members
+            .get(index)
+            .context("unknown group member")?
+            .lock()
+            .map_err(|_| anyhow::anyhow!("group member control poisoned"))?;
+        if member.detached {
+            return Ok(());
+        }
+        self.send(Message::Member {
+            address: member.expected.address.clone(),
+            event: MemberEvent::DesktopStacking(crate::manager::desktop_stacking_status(stacking)),
+        })
+    }
     /// Reports a step of an activated member towards its confirmed frame, each once.
     pub(crate) fn reached(&self, index: usize, step: PresentStep) -> Result<()> {
         let mut member = self
@@ -1234,6 +1254,9 @@ struct GroupMember {
     /// Frame rate the root measured last on this member's output
     /// (`frame-stats`); none while its surface is gone.
     frame_stats: Option<wlr_platform::FrameStats>,
+    /// Where the root said the wallpaper stands on this member's output
+    /// (`desktop-stacking`); none while its surface is gone.
+    desktop_stacking: Option<wlr_control::protocol::DesktopStacking>,
     /// The end of this member is in doubt: it kept its output past the detach
     /// deadline, or its root failed. Goes with the member's detach or with the
     /// proof that the root ended.
@@ -3659,6 +3682,7 @@ impl Server {
                 activation: None,
                 applied_interval: None,
                 frame_stats: None,
+                desktop_stacking: None,
                 doubt: None,
             });
         }
@@ -4444,6 +4468,18 @@ impl Server {
             .filter(|member| member.expected.address.output == name)
             .find_map(|member| member.frame_stats)
     }
+    /// Where the wallpaper of a Shared group stands on output `name` (the status
+    /// `desktop`).
+    pub(super) fn group_member_desktop_stacking(
+        &self,
+        name: &str,
+    ) -> Option<wlr_control::protocol::DesktopStacking> {
+        self.groups
+            .values()
+            .flat_map(|group| &group.members)
+            .filter(|member| member.expected.address.output == name)
+            .find_map(|member| member.desktop_stacking.clone())
+    }
     /// Playback rate the running Shared group `id` plays at now: its hosted
     /// sound's audible rate, else the rate the group root reports for its
     /// own clock (status `applied_playback_rate`).
@@ -4863,6 +4899,7 @@ impl Server {
                 Message::Member {
                     event: MemberEvent::FrameInterval { .. }
                         | MemberEvent::FrameStats(_)
+                        | MemberEvent::DesktopStacking(_)
                         | MemberEvent::Reached(_),
                     ..
                 }
@@ -4930,6 +4967,7 @@ impl Server {
                 member.deadline = None;
                 member.applied_interval = None;
                 member.frame_stats = None;
+                member.desktop_stacking = None;
                 let output = member.expected.address.output.clone();
                 self.release_member_binding(preparing_candidate, &member.expected.address)?;
                 group
@@ -4959,6 +4997,7 @@ impl Server {
             member.expected.current_lane = None;
             member.applied_interval = None;
             member.frame_stats = None;
+            member.desktop_stacking = None;
             if !member_detached(member)
                 && !matches!(member.stage, MemberStage::Detaching | MemberStage::Failed)
             {
@@ -5510,6 +5549,7 @@ impl Server {
                 member.expected.current_lane = None;
                 member.applied_interval = None;
                 member.frame_stats = None;
+                member.desktop_stacking = None;
                 self.release_member_binding(preparing_candidate, address)?;
             }
             MemberEvent::MemberFailed(reason) => {
@@ -5518,6 +5558,7 @@ impl Server {
                 member.expected.current_lane = None;
                 member.applied_interval = None;
                 member.frame_stats = None;
+                member.desktop_stacking = None;
                 if !owns_signal {
                     // The root reports this only after the native lifetime
                     // returned (or could not start). That member cannot
@@ -5568,6 +5609,12 @@ impl Server {
                 // Status only, as `frame-interval`: a retired member keeps none.
                 if member.stage != MemberStage::Failed && !member.detach_overdue() {
                     member.frame_stats = Some(*stats);
+                }
+            }
+            MemberEvent::DesktopStacking(stacking) => {
+                // Status only, as `frame-stats`.
+                if member.stage != MemberStage::Failed && !member.detach_overdue() {
+                    member.desktop_stacking = Some(stacking.clone());
                 }
             }
             MemberEvent::Reached(step) => {

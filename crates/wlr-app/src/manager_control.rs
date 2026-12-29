@@ -1521,6 +1521,7 @@ impl Server {
                             .get(name)
                             .or_else(|| self.candidates.get(name))
                             .and_then(|worker| worker.desktop_stacking.clone())
+                            .or_else(|| self.group_member_desktop_stacking(name))
                             .or_else(|| self.signals.stacking(name))
                     })
                     .flatten(),

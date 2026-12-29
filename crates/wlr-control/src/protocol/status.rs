@@ -523,9 +523,10 @@ pub enum AnalysisState {
     },
 }
 
-/// The desktop profile of an output (X11, KDE Plasma): the desktop manager whose window
-/// the background is stacked against, the rule, whether the current
-/// stacking holds it and the warnings (all stable codes, not text).
+/// The desktop profile of an output (X11, KDE Plasma; elsewhere on Wayland once
+/// the background of another program could not be kept below): the desktop
+/// manager whose window the background is stacked against, the rule, whether the
+/// current stacking holds it and the warnings (all stable codes, not text).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopStacking {
     /// `null` without a desktop manager window on the output.
@@ -595,12 +596,15 @@ pub enum StackingRule {
     AboveManager,
     /// No desktop manager window: at the bottom of the stack.
     Bottom,
+    /// Above the backgrounds of other programs in the same Wayland layer.
+    AboveBackgrounds,
 }
 
 closed_code_enum!(StackingRule {
     BelowManager => "below-manager",
     AboveManager => "above-manager",
     Bottom => "bottom",
+    AboveBackgrounds => "above-backgrounds",
 });
 
 /// A visible consequence of the stacking, by its code.

@@ -106,6 +106,7 @@ fn forgetting_a_waiting_shared_member_keeps_its_state_until_release() {
                 activation: None,
                 applied_interval: None,
                 frame_stats: None,
+                desktop_stacking: None,
                 doubt: None,
             }
         })

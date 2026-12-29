@@ -49,7 +49,7 @@ pub(crate) mod screensaver;
     )
 )]
 mod environment;
-pub(crate) use environment::{Compositor, Environment, IdleEndpoint, LockEndpoint};
+pub(crate) use environment::{Compositor, Environment, IdleEndpoint, LockEndpoint, compositor_ipc};
 
 /// Which sources the configuration can act on. Automatic reasons off
 /// (`automatic = false` in `[power]`) want none; otherwise a source is wanted while its

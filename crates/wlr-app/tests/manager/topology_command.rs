@@ -430,6 +430,7 @@ fn merging(b: crate::manager::Connection, b_shows: bool) -> crate::manager_runti
                 activation: None,
                 applied_interval: None,
                 frame_stats: None,
+                desktop_stacking: None,
                 doubt: None,
             }
         })

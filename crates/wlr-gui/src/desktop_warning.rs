@@ -5,8 +5,9 @@
 //!
 //! The profile says where the background stands relative to the window of the
 //! program that draws desktop icons (nemo-desktop, xfdesktop, caja on X11,
-//! Plasma under KWin) and what that costs. It is absent on other Wayland
-//! compositors and until it is reported: then nothing is shown. The texts live in
+//! Plasma under KWin) and what that costs. On other Wayland compositors it
+//! appears once the background of another program could not be kept below the
+//! wallpaper. While it is absent nothing is shown. The texts live in
 //! `ui/desktop_warning.slint`; here only the codes are chosen, so the
 //! choice is tested without a display.
 
@@ -23,7 +24,10 @@ pub enum Notice {
     /// `unknown-desktop-manager`: the wallpaper covers a desktop window of a
     /// program the engine does not know.
     UnknownManager,
-    /// `stacking-not-held`: the window order breaks the rule and the restack
+    /// `stacking-not-held` with `above-backgrounds`: the background of a desktop
+    /// shell or another program hides the wallpaper (Wayland).
+    Covered,
+    /// `stacking-not-held` elsewhere: the window order breaks the rule and the restack
     /// budget is spent (the engine stopped trying for a while). A short
     /// `held: false` while a restack is still running is not a notice.
     NotHeld,
@@ -36,13 +40,17 @@ impl Notice {
             Self::IconsHidden => 0,
             Self::UnknownManager => 1,
             Self::NotHeld => 2,
+            Self::Covered => 3,
         }
     }
 
-    fn of(warning: &StackingWarning) -> Self {
+    fn of(warning: &StackingWarning, rule: &StackingRule) -> Self {
         match warning {
             StackingWarning::DesktopIconsHidden => Self::IconsHidden,
             StackingWarning::UnknownDesktopManager => Self::UnknownManager,
+            StackingWarning::StackingNotHeld if *rule == StackingRule::AboveBackgrounds => {
+                Self::Covered
+            }
             StackingWarning::StackingNotHeld => Self::NotHeld,
         }
     }
@@ -82,7 +90,11 @@ impl DesktopView {
     pub fn of(desktop: Option<&DesktopStacking>) -> Option<Self> {
         let desktop = desktop?;
         let mut notices: Vec<Notice> = Vec::with_capacity(desktop.warnings.len());
-        for notice in desktop.warnings.iter().map(Notice::of) {
+        for notice in desktop
+            .warnings
+            .iter()
+            .map(|warning| Notice::of(warning, &desktop.rule))
+        {
             if !notices.contains(&notice) {
                 notices.push(notice);
             }
@@ -109,12 +121,13 @@ impl DesktopView {
     }
 
     /// Slint code of the rule: 0 below the manager, 1 above it, 2 bottom of
-    /// the stack.
+    /// the stack, 3 above the backgrounds of other programs.
     pub fn rule_code(&self) -> i32 {
         match &self.rule {
             StackingRule::BelowManager => 0,
             StackingRule::AboveManager => 1,
             StackingRule::Bottom => 2,
+            StackingRule::AboveBackgrounds => 3,
         }
     }
 }
@@ -224,6 +237,18 @@ mod tests {
             view.codes,
             "manager=none rule=bottom held=false warnings=stacking-not-held"
         );
+    }
+
+    /// A Wayland shell whose own background keeps coming back over the wallpaper.
+    #[test]
+    fn a_background_that_keeps_covering_the_wallpaper_is_a_notice() {
+        let desktop = wire(
+            json!({"manager":null,"rule":"above-backgrounds","held":false,
+            "warnings":["stacking-not-held"]}),
+        );
+        let view = DesktopView::of(desktop.as_ref()).expect("profile");
+        assert_eq!(view.notices, [Notice::Covered]);
+        assert_eq!((view.manager_code(), view.rule_code()), (-1, 3));
     }
 
     #[test]

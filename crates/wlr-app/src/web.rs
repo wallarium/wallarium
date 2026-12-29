@@ -105,6 +105,7 @@ pub fn run_options(
         pointer_policy: wlr_platform::PointerPolicy::Passthrough,
         stop: wlr_platform::StopToken::default(),
         hold: wlr_platform::SurfaceHold::default(),
+        compositor_ipc: crate::manager_runtime::desktop_signals::compositor_ipc(),
     })
 }
 

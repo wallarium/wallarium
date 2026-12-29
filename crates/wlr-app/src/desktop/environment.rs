@@ -55,6 +55,20 @@ pub(crate) fn layout_from_vars(
     kwin(&set)
 }
 
+/// The compositor IPC of this process's session, for a display process
+/// ([`wlr_platform::RunOptions::compositor_ipc`]).
+pub(crate) fn compositor_ipc() -> Option<LayoutEndpoint> {
+    #[cfg(not(test))]
+    {
+        layout_from_vars(|name| std::env::var_os(name))
+    }
+    // Unit tests never reach the live compositor.
+    #[cfg(test)]
+    {
+        None
+    }
+}
+
 fn hyprland(set: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<LayoutEndpoint> {
     let signature = set("HYPRLAND_INSTANCE_SIGNATURE")?;
     let runtime = PathBuf::from(set("XDG_RUNTIME_DIR")?);

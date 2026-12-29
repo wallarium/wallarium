@@ -51,11 +51,11 @@ const LOCK_NOTIFY: &str = "hyprland_lock_notifier_v1";
 
 /// Namespace of the background surface outside KWin. User layer rules (niri
 /// `layer-rule`, for example) match on it, so it does not change.
-const DEFAULT_NAMESPACE: &str = "wallarium";
+pub(crate) const DEFAULT_NAMESPACE: &str = "wallarium";
 
 /// Dedicated input layer, outside exact-match rules for the visible background.
 #[cfg(any(target_os = "linux", test))]
-const INPUT_NAMESPACE: &str = "wallarium-input";
+pub(crate) const INPUT_NAMESPACE: &str = "wallarium-input";
 
 /// Compositor behaviour the background surface depends on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

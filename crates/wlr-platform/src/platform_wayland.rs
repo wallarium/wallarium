@@ -4,6 +4,7 @@
 use super::*;
 use crate::frame_requests::{FeedbackUse, FrameRequests, RequestedFrame};
 use crate::frame_stats::{FrameMeter, FrameSource};
+use crate::layer_order::{FirstFrame, LayerOrder, Raise};
 use crate::schedule::{Backend, FeedbackPeriodChange};
 use crate::vblank::VblankClock;
 use crate::visual::VisualLifecycle;
@@ -17,8 +18,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, Region},
-    delegate_compositor, delegate_layer, delegate_output, delegate_registry, delegate_xdg_shell,
+    delegate_compositor, delegate_output, delegate_registry, delegate_xdg_shell,
     delegate_xdg_window,
+    globals::GlobalData,
     output::{OutputHandler, OutputState},
     reexports::{
         calloop::{EventLoop, Interest, Mode, PostAction, generic::Generic},
@@ -37,6 +39,10 @@ use smithay_client_toolkit::{
             },
             xdg::toplevel_tag::v1::client::xdg_toplevel_tag_manager_v1::XdgToplevelTagManagerV1,
         },
+        protocols_wlr::layer_shell::v1::client::{
+            zwlr_layer_shell_v1::ZwlrLayerShellV1,
+            zwlr_layer_surface_v1::{self, ZwlrLayerSurfaceV1},
+        },
     },
     registry::{ProvidesRegistryState, RegistryHandler, RegistryState},
     seat::SeatState,
@@ -44,7 +50,7 @@ use smithay_client_toolkit::{
         WaylandSurface,
         wlr_layer::{
             Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
-            LayerSurfaceConfigure,
+            LayerSurfaceConfigure, LayerSurfaceData, SurfaceKind,
         },
         xdg::{
             XdgShell,
@@ -56,7 +62,7 @@ use smithay_client_toolkit::{
 use wayland_client::{
     ConnectError, Connection, Dispatch, Proxy, QueueHandle,
     backend::WaylandError,
-    delegate_noop,
+    delegate_dispatch, delegate_noop,
     globals::registry_queue_init,
     protocol::{wl_buffer, wl_callback, wl_output, wl_shm, wl_surface},
 };
@@ -463,6 +469,10 @@ where
         visual_done: None,
         visual_diagnostic: None,
         hold_sync: None,
+        order: None,
+        order_sync: None,
+        outgoing: None,
+        incoming: None,
     };
     // Initial output names arrive asynchronously. Dispatch remains bounded even
     // when a compositor never provides output metadata or configure permission.
@@ -526,6 +536,95 @@ where
     };
     let continuous = options.duration.is_none();
     let recover_layer_close = continuous && matches!(options.mode, OutputMode::Background { .. });
+    // The wallpaper's surface in the background layer of the selected output and
+    // the input surface above it, where that is separate.
+    let layer_role = |state: &State, shell: &LayerShell, output: &str| {
+        let selected_output = state
+            .selected_output
+            .as_ref()
+            .expect("background creation requires a selected output");
+        let layer = create_background_layer(
+            shell,
+            &qh,
+            state.compositor.create_surface(&qh),
+            profile.layer_namespace(),
+            selected_output,
+        );
+        let input = if pointer_target == PointerTarget::Separate {
+            let namespace = profile
+                .input_layer_namespace()
+                .expect("only the Generic profile selects a separate input surface");
+            let viewporter = viewporter
+                .as_ref()
+                .expect("a separate input surface requires wp_viewporter");
+            let buffer = TransparentBuffer::new(state.native_pointer.shm(), &qh)?;
+            let layer = create_background_layer(
+                shell,
+                &qh,
+                state.compositor.create_surface(&qh),
+                Some(namespace),
+                selected_output,
+            );
+            Some((namespace, InputSurface::new(layer, viewporter, buffer, &qh)))
+        } else {
+            None
+        };
+        let (input_namespace, input) = input.unzip();
+        eprintln!(
+            "creating background on Wayland output {output} \
+             (compositor profile {}, layer namespace {}, input layer namespace {})",
+            profile.name(),
+            // from_globals gives only Wayland profiles, all named.
+            profile.layer_namespace().unwrap_or_default(),
+            input_namespace.unwrap_or("none"),
+        );
+        Ok::<_, PlatformError>((Role::Background(layer), input))
+    };
+    // What a new surface gets besides its role; its first commit asks for a
+    // configure.
+    let dress =
+        |state: &State, target: &NativeTarget, input: Option<&InputSurface>| {
+            let surface = target.surface();
+            if pointer_target.visible_accepts_input() {
+                let region = Region::new(&state.compositor)
+                    .map_err(|error| wayland("surface input region", error))?;
+                region.add(0, 0, state.logical.0 as i32, state.logical.1 as i32);
+                surface.set_input_region(Some(region.wl_region()));
+            } else {
+                surface.set_input_region(Some(empty_input.wl_region()));
+            }
+            let scaling = fractional_manager.as_ref().zip(viewporter.as_ref()).map(
+                |(manager, viewporter)| {
+                    (
+                        manager.get_fractional_scale(surface, &qh, ()),
+                        viewporter.get_viewport(surface, &qh, ()),
+                    )
+                },
+            );
+            surface.commit();
+            if let Some(input) = input {
+                // Request the visible geometry before the input layer's initial configure.
+                input.layer.wl_surface().commit();
+            }
+            Ok::<_, PlatformError>(scaling)
+        };
+    // KWin orders the wallpaper by its own script (`desktop::PlasmaDesktop`).
+    if recover_layer_close
+        && profile == CompositorProfile::Generic
+        && let SurfaceShell::Layer { output, .. } = &surface_shell
+    {
+        let (waker, source) =
+            crate::presentation_wake().map_err(|e| wayland("layer order wake", e))?;
+        events
+            .handle()
+            .insert_source(source.0, |(), &mut (), _: &mut State| {})
+            .map_err(|e| wayland("layer order wake", e))?;
+        state.order = Some(LayerOrder::new(
+            output,
+            options.compositor_ipc.as_ref(),
+            waker,
+        ));
+    }
     let mut renderer: Option<R> = None;
     let mut wake_registration = None;
     // Read the opt-in once. Disabled tracing adds no diagnostic clocks or formatting.
@@ -674,6 +773,48 @@ where
                     options.hold.confirm();
                 }
             }
+            if may_raise(&state, renderer.as_ref(), held)
+                && let Some(order) = &mut state.order
+                && order.due(now)
+            {
+                match (order.raise(), &surface_shell) {
+                    (Raise::Relayer, _) => state.relayer(&connection, &qh),
+                    (Raise::Replace, SurfaceShell::Layer { shell, output }) => {
+                        let (role, input_surface) = layer_role(&state, shell, output)?;
+                        let target = Arc::new(NativeTarget::new(role, connection.clone()));
+                        let scaling = dress(&state, &target, input_surface.as_ref())?;
+                        state.incoming = Some(IncomingSurface {
+                            target,
+                            input_surface,
+                            scaling,
+                            scale120: None,
+                            configured: None,
+                        });
+                    }
+                    (Raise::Replace, _) => unreachable!("only a layer surface has an order"),
+                }
+            }
+            if let Some(renderer) = &mut renderer
+                && renderer.presentation_allowed()
+                && let Some((incoming, size)) = state
+                    .incoming
+                    .take_if(|incoming| incoming.configured.is_some())
+                    .and_then(|incoming| incoming.configured.map(|size| (incoming, size)))
+            {
+                // The presenter goes on where it was: neither its source nor the
+                // host sees a surface go or come.
+                let moved = renderer
+                    .replace_surface(Arc::clone(&incoming.target))
+                    .map_err(|error| presenter("replace surface", error))?;
+                if moved {
+                    state.adopt(incoming, size)?;
+                    schedule.cancel_pending();
+                    // The first commit of a surface waits for no frame callback.
+                    schedule.permission = true;
+                } else if let Some(order) = &mut state.order {
+                    order.confirmed();
+                }
+            }
             if state.target.is_none() && !held && !state.closed && !state.visual.fenced() {
                 let available = match &options.mode {
                     OutputMode::Preview { .. } => true,
@@ -741,49 +882,9 @@ where
                             }
                         }
                         SurfaceShell::Layer { shell, output } => {
-                            let surface = state.compositor.create_surface(&qh);
-                            let selected_output = state
-                                .selected_output
-                                .as_ref()
-                                .expect("background creation requires a selected output");
-                            let layer = create_background_layer(
-                                shell,
-                                &qh,
-                                surface,
-                                profile.layer_namespace(),
-                                selected_output,
-                            );
-                            let input_namespace = if pointer_target == PointerTarget::Separate {
-                                let namespace = profile.input_layer_namespace().expect(
-                                    "only the Generic profile selects a separate input surface",
-                                );
-                                let viewporter = viewporter
-                                    .as_ref()
-                                    .expect("a separate input surface requires wp_viewporter");
-                                let buffer =
-                                    TransparentBuffer::new(state.native_pointer.shm(), &qh)?;
-                                let input_layer = create_background_layer(
-                                    shell,
-                                    &qh,
-                                    state.compositor.create_surface(&qh),
-                                    Some(namespace),
-                                    selected_output,
-                                );
-                                state.input_surface =
-                                    Some(InputSurface::new(input_layer, viewporter, buffer, &qh));
-                                Some(namespace)
-                            } else {
-                                None
-                            };
-                            eprintln!(
-                                "creating background on Wayland output {output} \
-                                 (compositor profile {}, layer namespace {}, input layer namespace {})",
-                                profile.name(),
-                                // from_globals gives only Wayland profiles, all named.
-                                profile.layer_namespace().unwrap_or_default(),
-                                input_namespace.unwrap_or("none"),
-                            );
-                            Role::Background(layer)
+                            let (role, input_surface) = layer_role(&state, shell, output)?;
+                            state.input_surface = input_surface;
+                            role
                         }
                     };
                     // Arc lease retains native handles until the presenter drops.
@@ -797,28 +898,8 @@ where
                         .input
                         .new_target()
                         .map_err(|error| wayland("surface input", error))?;
-                    if !pointer_target.visible_accepts_input() {
-                        target
-                            .surface()
-                            .set_input_region(Some(empty_input.wl_region()));
-                    } else {
-                        let region = Region::new(&state.compositor)
-                            .map_err(|error| wayland("surface input region", error))?;
-                        region.add(0, 0, state.logical.0 as i32, state.logical.1 as i32);
-                        target.surface().set_input_region(Some(region.wl_region()));
-                    }
-                    if let (Some(manager), Some(viewporter)) =
-                        (fractional_manager.as_ref(), viewporter.as_ref())
-                    {
-                        state.fractional =
-                            Some(manager.get_fractional_scale(target.surface(), &qh, ()));
-                        state.viewport = Some(viewporter.get_viewport(target.surface(), &qh, ()));
-                    }
-                    target.surface().commit();
-                    if let Some(input_surface) = &state.input_surface {
-                        // Request the visible geometry before the input layer's initial configure.
-                        input_surface.layer.wl_surface().commit();
-                    }
+                    let scaling = dress(&state, &target, state.input_surface.as_ref())?;
+                    (state.fractional, state.viewport) = scaling.unzip();
                     state.target = Some(target);
                     if let Some(trace) = &mut state.trace {
                         trace.target_created(Instant::now());
@@ -865,6 +946,9 @@ where
                 if let Some(stats) = state.feedback.meter.tick(Instant::now()) {
                     renderer.frame_stats_changed(stats);
                 }
+                if let Some(stacking) = state.order.as_mut().and_then(LayerOrder::undelivered) {
+                    renderer.desktop_stacking_changed(stacking);
+                }
             }
             state
                 .visual
@@ -874,13 +958,9 @@ where
                 .visual_done
                 .take()
                 .map(|request| (request, Instant::now()))
-                && let Some(receipt) =
-                    state
-                        .visual
-                        .complete(request)
-                        .map_err(|error| {
-                            state.withdrawal_error("callback-consume", consumed_at, error)
-                        })?
+                && let Some(receipt) = state.visual.complete(request).map_err(|error| {
+                    state.withdrawal_error("callback-consume", consumed_at, error)
+                })?
             {
                 if let Some(diagnostic) = &mut state.visual_diagnostic {
                     diagnostic.consumed(request, consumed_at);
@@ -1058,6 +1138,11 @@ where
                         || {
                             // This runs only after the fence succeeds and before the null commit.
                             state.input_surface = None;
+                            state.outgoing = None;
+                            state.incoming = None;
+                            if let Some(order) = &mut state.order {
+                                order.surface_gone();
+                            }
                             target.withdraw(&qh, request)
                         },
                         Instant::now,
@@ -1179,6 +1264,15 @@ where
                     crate::cadence_probe::present(frames, present_started, Instant::now());
                     frames += 1;
                     state.feedback.buffer_committed(frame);
+                    match state
+                        .order
+                        .as_mut()
+                        .and_then(|order| order.frame_shown(Instant::now()))
+                    {
+                        Some(FirstFrame::RaiseAndConfirm) => state.relayer(&connection, &qh),
+                        Some(FirstFrame::Confirm) => state.confirm_order(&connection, &qh),
+                        None => {}
+                    }
                 }
             }
             let LoopWait {
@@ -1196,6 +1290,11 @@ where
                         .map(|pending| pending.expires),
                     close_deadline,
                     renderer.as_ref().and(state.feedback.meter.next_tick()),
+                    state
+                        .order
+                        .as_ref()
+                        .filter(|_| may_raise(&state, renderer.as_ref(), options.hold.held()))
+                        .and_then(LayerOrder::deadline),
                 ],
             );
             if let Some(trace) = &mut state.trace {
@@ -1299,6 +1398,19 @@ fn create_background_layer(
     layer.set_exclusive_zone(-1);
     layer.set_keyboard_interactivity(KeyboardInteractivity::None);
     layer
+}
+
+/// Takes the surface out of the background layer and back: the compositor adds
+/// it on top. Both commits reach it together, so no frame shows the way.
+fn relayer(layer: &LayerSurface) {
+    // `set_layer` came with version 2; an older compositor keeps the order.
+    if !matches!(layer.kind(), SurfaceKind::Wlr(wlr) if wlr.version() >= 2) {
+        return;
+    }
+    for step in [Layer::Bottom, Layer::Background] {
+        layer.set_layer(step);
+        layer.commit();
+    }
 }
 
 struct TransparentBuffer {
@@ -1421,6 +1533,56 @@ struct State {
     /// Round trip after a held surface was destroyed; the hold is confirmed
     /// once it is answered.
     hold_sync: Option<wl_callback::WlCallback>,
+    /// The wallpaper's place among other backgrounds, where this loop holds it.
+    order: Option<LayerOrder>,
+    /// Round trip after a raise or the first frame of a surface ([`LayerOrder::confirmed`]).
+    order_sync: Option<wl_callback::WlCallback>,
+    /// The surface a [`Raise::Replace`] replaces. It keeps its last picture on
+    /// the screen until the compositor has drawn the new one.
+    outgoing: Option<Arc<NativeTarget>>,
+    /// The surface that will replace the current one, until it is configured.
+    incoming: Option<IncomingSurface>,
+}
+
+/// A new surface for the same wallpaper on the same output ([`Raise::Replace`]).
+/// It is not a new visual: the picture, its size and identity stay.
+struct IncomingSurface {
+    target: Arc<NativeTarget>,
+    input_surface: Option<InputSurface>,
+    scaling: Option<(WpFractionalScaleV1, WpViewport)>,
+    /// Scale the compositor told this surface.
+    scale120: Option<u32>,
+    /// Logical size, once configured.
+    configured: Option<(u32, u32)>,
+}
+
+impl Drop for IncomingSurface {
+    fn drop(&mut self) {
+        if let Some((fractional, viewport)) = self.scaling.take() {
+            viewport.destroy();
+            fractional.destroy();
+        }
+    }
+}
+
+/// Whether the wallpaper may be raised now: its surface is shown and stays. A
+/// new surface also needs a frame, which a paused or not yet admitted presenter
+/// does not draw.
+fn may_raise<R: Presenter>(state: &State, renderer: Option<&R>, held: bool) -> bool {
+    let shown = state.target.is_some()
+        && state.incoming.is_none()
+        && !held
+        && !state.closed
+        && !state.output_removed
+        && !state.visual.fenced();
+    shown
+        && state
+            .order
+            .as_ref()
+            .is_some_and(|order| match order.raise() {
+                Raise::Relayer => true,
+                Raise::Replace => renderer.is_some_and(Presenter::presentation_allowed),
+            })
 }
 
 impl State {
@@ -1477,9 +1639,66 @@ impl State {
         self.requested_frame.state_only_commit();
         self.feedback.invalidate_request();
     }
+    /// Puts the wallpaper's surfaces on top of their layer, the input surface
+    /// above the visible one. The state alone is committed: the picture stays.
+    fn relayer(&mut self, connection: &Connection, qh: &QueueHandle<Self>) {
+        self.discard_uncommitted_frame_requests();
+        if let Some(layer) = self.target().layer() {
+            relayer(layer);
+        }
+        if let Some(input) = self.input_surface.as_ref().filter(|input| input.attached) {
+            relayer(&input.layer);
+        }
+        self.confirm_order(connection, qh);
+    }
+    /// Goes over to a surface configured with `size`; the old one stays on the
+    /// screen until the new one is drawn.
+    fn adopt(
+        &mut self,
+        mut incoming: IncomingSurface,
+        size: (u32, u32),
+    ) -> Result<(), PlatformError> {
+        self.input.forget_delivery();
+        self.withdraw_input();
+        self.outgoing = self.target.replace(Arc::clone(&incoming.target));
+        self.input_surface = incoming.input_surface.take();
+        if let Some(viewport) = self.viewport.take() {
+            viewport.destroy();
+        }
+        if let Some(fractional) = self.fractional.take() {
+            fractional.destroy();
+        }
+        (self.fractional, self.viewport) = incoming.scaling.take().unzip();
+        if let Some(scale120) = incoming.scale120 {
+            self.scale120 = scale120;
+        }
+        self.input
+            .new_target()
+            .map_err(|error| wayland("surface input", error))?;
+        self.frame_ready = false;
+        self.requested_frame = RequestedFrame::default();
+        self.feedback.new_target();
+        if let Some(order) = &mut self.order {
+            order.surface_replaced();
+        }
+        if let Some(trace) = &mut self.trace {
+            trace.target_created(Instant::now());
+        }
+        self.configure(size);
+        Ok(())
+    }
+    fn confirm_order(&mut self, connection: &Connection, qh: &QueueHandle<Self>) {
+        self.order_sync = Some(connection.display().sync(qh, LayerOrderSync));
+    }
     /// The surface's native role goes: its input deliveries are forgotten and
     /// its target released.
     fn clear_target(&mut self) {
+        self.outgoing = None;
+        self.incoming = None;
+        self.order_sync = None;
+        if let Some(order) = &mut self.order {
+            order.surface_gone();
+        }
         self.input.forget_delivery();
         self.withdraw_input();
         self.input_surface = None;
@@ -1602,6 +1821,7 @@ impl CompositorHandler for State {
         if self.is_current_surface(surface) && !self.visual.fenced() {
             crate::cadence_probe::callback(Instant::now());
             self.frame_ready = true;
+            self.outgoing = None;
             if let Some(trace) = &mut self.trace {
                 trace.callback(Instant::now());
             }
@@ -1664,6 +1884,20 @@ impl LayerShellHandler for State {
             self.visual
                 .invalidate("surface closed during visual withdrawal");
             self.withdraw_input();
+        } else if self
+            .incoming
+            .take_if(|incoming| {
+                incoming.target.surface() == layer.wl_surface()
+                    || incoming
+                        .input_surface
+                        .as_ref()
+                        .is_some_and(|input| input.layer == *layer)
+            })
+            .is_some()
+            && let Some(order) = &mut self.order
+        {
+            // The old surface goes on.
+            order.confirmed();
         }
     }
     fn configure(
@@ -1675,12 +1909,26 @@ impl LayerShellHandler for State {
         _: u32,
     ) {
         if self.is_current_surface(layer.wl_surface()) {
+            if self.configured
+                && self.logical == configure.new_size
+                && let Some(order) = &mut self.order
+            {
+                order.configured_again(Instant::now());
+            }
             self.configure(configure.new_size);
         } else if surface_accepts_configure(self.closed, self.output_removed)
             && let Some(input) = &mut self.input_surface
             && input.layer == *layer
         {
             input.configure(configure.new_size);
+        } else if let Some(incoming) = &mut self.incoming {
+            if incoming.target.surface() == layer.wl_surface() {
+                incoming.configured = Some(configure.new_size);
+            } else if let Some(input) = &mut incoming.input_surface
+                && input.layer == *layer
+            {
+                input.configure(configure.new_size);
+            }
         }
     }
 }
@@ -1724,6 +1972,13 @@ impl Dispatch<WpFractionalScaleV1, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = &event
+            && let Some(incoming) = &mut state.incoming
+            && incoming.scaling.as_ref().map(|(object, _)| object) == Some(fractional)
+        {
+            incoming.scale120 = Some(*scale);
+            return;
+        }
         if state.fractional.as_ref() != Some(fractional) {
             return;
         }
@@ -1808,6 +2063,29 @@ impl Dispatch<wl_callback::WlCallback, SurfaceHoldSync> for State {
             && state.hold_sync.as_ref() == Some(callback)
         {
             state.hold_sync = None;
+        }
+    }
+}
+
+/// User data of the round trip that follows a raise in the layer.
+struct LayerOrderSync;
+
+impl Dispatch<wl_callback::WlCallback, LayerOrderSync> for State {
+    fn event(
+        state: &mut Self,
+        callback: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        _: &LayerOrderSync,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_callback::Event::Done { .. })
+            && state.order_sync.as_ref() == Some(callback)
+        {
+            state.order_sync = None;
+            if let Some(order) = &mut state.order {
+                order.confirmed();
+            }
         }
     }
 }
@@ -2227,7 +2505,29 @@ delegate_output!(State);
 delegate_registry!(State);
 delegate_xdg_shell!(State);
 delegate_xdg_window!(State);
-delegate_layer!(State);
+delegate_dispatch!(State: [ZwlrLayerShellV1: GlobalData] => LayerShell);
+
+impl Dispatch<ZwlrLayerSurfaceV1, LayerSurfaceData> for State {
+    fn event(
+        state: &mut Self,
+        layer: &ZwlrLayerSurfaceV1,
+        event: zwlr_layer_surface_v1::Event,
+        data: &LayerSurfaceData,
+        connection: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        // Without a buffer a surface starts anew, and the configures sent before
+        // are void: wlroots ends the connection of a client that acknowledges
+        // one, as the toolkit does below. Such a configure can be on its way
+        // while the picture is withdrawn.
+        if state.visual.fenced() && matches!(event, zwlr_layer_surface_v1::Event::Configure { .. })
+        {
+            return;
+        }
+        <LayerShell as Dispatch<_, _, Self>>::event(state, layer, event, data, connection, qh);
+    }
+}
+
 delegate_noop!(State: ignore WpFractionalScaleManagerV1);
 delegate_noop!(State: ignore WpViewporter);
 delegate_noop!(State: ignore XdgToplevelTagManagerV1);
@@ -2263,6 +2563,9 @@ impl Dispatch<WpPresentation, ()> for State {
 }
 delegate_noop!(State: ignore WpViewport);
 
+#[cfg(test)]
+#[path = "layer_order_compositor_tests.rs"]
+mod layer_order_compositor_tests;
 #[cfg(test)]
 #[path = "visual_platform_tests.rs"]
 mod visual_platform_tests;

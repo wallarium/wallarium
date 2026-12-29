@@ -1254,6 +1254,7 @@ pub(crate) fn desktop_stacking_status(
         platform::StackingRule::BelowManager => wire::StackingRule::BelowManager,
         platform::StackingRule::AboveManager => wire::StackingRule::AboveManager,
         platform::StackingRule::Bottom => wire::StackingRule::Bottom,
+        platform::StackingRule::AboveBackgrounds => wire::StackingRule::AboveBackgrounds,
     };
     let warnings = stacking
         .warnings()
@@ -1276,12 +1277,53 @@ pub(crate) fn desktop_stacking_status(
     }
 }
 
+/// The fields of a `desktop-stacking` report, shared by the worker event and the
+/// Shared member event of that name.
+pub(crate) fn desktop_stacking_value(status: &wlr_control::protocol::DesktopStacking) -> Value {
+    json!({"manager":status.manager,"rule":status.rule,
+        "held":status.held,"warnings":status.warnings})
+}
+
 /// The `desktop-stacking` worker event for a profile: its status form
 /// ([`desktop_stacking_status`]) with the event name.
 pub(crate) fn desktop_stacking_event(stacking: wlr_platform::DesktopStacking) -> Value {
-    let status = desktop_stacking_status(stacking);
-    json!({"event":"desktop-stacking","manager":status.manager,"rule":status.rule,
-        "held":status.held,"warnings":status.warnings})
+    let mut event = desktop_stacking_value(&desktop_stacking_status(stacking));
+    event["event"] = json!("desktop-stacking");
+    event
+}
+
+/// The status value (`outputs[].desktop`, diagnostics `desktop_stacking`)
+/// of a `desktop-stacking` report. The display process writes it from the same
+/// protocol types ([`desktop_stacking_status`]), so the codes are decoded by
+/// the protocol itself. The number of warnings is bounded so status stays small.
+pub(crate) fn desktop_stacking_from(
+    event: &Value,
+) -> Result<wlr_control::protocol::DesktopStacking> {
+    /// More warnings than any profile has (three known codes today).
+    const MAX_WARNINGS: usize = 8;
+    let manager = &event["manager"];
+    ensure!(
+        manager.is_null() || manager.is_string(),
+        "desktop manager must be a code or null"
+    );
+    ensure!(
+        event["rule"].is_string(),
+        "desktop stacking rule must be a code"
+    );
+    ensure!(
+        event["held"].is_boolean(),
+        "desktop stacking held must be a boolean"
+    );
+    ensure!(
+        event["warnings"].as_array().is_some_and(|warnings| {
+            warnings.len() <= MAX_WARNINGS && warnings.iter().all(Value::is_string)
+        }),
+        "desktop stacking warnings must be at most {MAX_WARNINGS} codes"
+    );
+    Ok(serde_json::from_value(
+        json!({"manager":manager,"rule":event["rule"],
+        "held":event["held"],"warnings":event["warnings"]}),
+    )?)
 }
 
 #[derive(Default)]

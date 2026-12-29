@@ -319,8 +319,8 @@ impl Member {
         }
     }
 
-    /// Passes the X11 desktop profile of this output's background to the
-    /// manager status.
+    /// Passes the desktop profile of this output's background to the manager
+    /// status.
     pub(super) fn desktop_stacking_changed(&self, stacking: wlr_platform::DesktopStacking) {
         if let Some(control) = &self.control
             && let Err(error) = control.desktop_stacking(stacking)
@@ -1084,6 +1084,17 @@ impl Presenter for SharedOutputPresenter {
             self.member.geometry_changed(surface)?;
         }
         Ok(())
+    }
+    fn replace_surface(
+        &mut self,
+        target: Arc<wlr_platform::NativeTarget>,
+    ) -> Result<bool, RenderError> {
+        // The member keeps its lifetime: for the source and the manager this is
+        // the same output with the same picture.
+        self.sink = crate::output_sink::OutputSink::create(&self.gpu, target.into())?;
+        self.surface_state = SurfaceState::Configured;
+        self.member.request_repaint();
+        Ok(true)
     }
     fn frame_pending(&self) -> bool {
         // Surface loss must reach present even without pending content.

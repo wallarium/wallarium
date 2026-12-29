@@ -302,6 +302,10 @@ fn shared_control_all_member_variants_roundtrip_without_admission_effects() {
             }),
             Matched::FrameStats,
         ),
+        (
+            MemberEvent::DesktopStacking(crate::manager::desktop_stacking_status(COVERED)),
+            Matched::DesktopStacking,
+        ),
         (MemberEvent::Reached(PresentStep::Drawn), Matched::Reached),
     ];
     for (event, matched) in events {
@@ -684,6 +688,34 @@ fn every_step_to_the_first_frame_has_its_own_wire_name() {
     let mut unknown = wire(&message(&member, MemberEvent::Reached(PresentStep::Drawn)));
     unknown["data"]["step"] = json!("shown");
     assert!(parse(&unknown).is_err());
+}
+
+/// Another background keeps covering the wallpaper of one output.
+const COVERED: wlr_platform::DesktopStacking = wlr_platform::DesktopStacking {
+    manager: None,
+    rule: wlr_platform::StackingRule::AboveBackgrounds,
+    held: false,
+    budget_spent: true,
+};
+
+#[test]
+fn shared_control_desktop_stacking_has_the_fields_of_the_worker_event() {
+    let member = member("A", 1, 60);
+    let original = message(
+        &member,
+        MemberEvent::DesktopStacking(crate::manager::desktop_stacking_status(COVERED)),
+    );
+    let baseline = wire(&original);
+    assert_eq!(baseline["kind"], "desktop-stacking");
+    assert_eq!(
+        baseline["data"],
+        json!({"manager":null,"rule":"above-backgrounds","held":false,
+            "warnings":["stacking-not-held"]})
+    );
+    assert_eq!(parse(&baseline).unwrap(), original);
+    let mut extra = baseline;
+    extra["data"]["by"] = json!("shell");
+    assert!(parse(&extra).is_err(), "strict data fields");
 }
 
 /// A member output's measured frame rate travels as its own strict kind

@@ -1268,6 +1268,38 @@ impl Member {
     }
 }
 
+/// A member of a Shared group tells the manager where the wallpaper stands on
+/// its output, and on no other.
+#[test]
+fn a_group_member_reports_where_its_wallpaper_stands() {
+    let (control, events) = control_of(&["A", "B"]);
+    let member = Member::new(
+        1,
+        Some(group(&control, 1)),
+        None,
+        None,
+        StopToken::default(),
+    )
+    .expect("group member");
+    while events.try_recv().is_ok() {}
+    member.desktop_stacking_changed(wlr_platform::DesktopStacking {
+        manager: None,
+        rule: wlr_platform::StackingRule::AboveBackgrounds,
+        held: false,
+        budget_spent: true,
+    });
+    let event = events.try_recv().expect("a report for the manager");
+    assert_eq!(event["event"], "shared-member");
+    assert_eq!(event["message"]["kind"], "desktop-stacking");
+    assert_eq!(event["message"]["member"]["output"], "B");
+    assert_eq!(
+        event["message"]["data"],
+        serde_json::json!({"manager": null, "rule": "above-backgrounds", "held": false,
+            "warnings": ["stacking-not-held"]})
+    );
+    assert!(events.try_recv().is_err(), "one report");
+}
+
 /// What `SharedOutputPresenter::frame_interval_changed` forwards: the root
 /// reports a member's applied spacing once per change, a repeat sends nothing,
 /// and a new surface of the output reports again after the old one went away

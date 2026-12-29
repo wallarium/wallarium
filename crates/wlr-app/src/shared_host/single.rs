@@ -202,11 +202,10 @@ impl OutputControl {
         }
     }
 
-    /// The X11 desktop profile of this output's background (status only).
-    /// The group protocol carries no desktop profile, so `Group` does nothing.
+    /// Where this output's background stands on the desktop (status only).
     pub(crate) fn desktop_stacking(&self, stacking: wlr_platform::DesktopStacking) -> Result<()> {
         match self {
-            Self::Group { .. } => Ok(()),
+            Self::Group { control, index } => control.desktop_stacking(*index, stacking),
             Self::Single(single) => single.control.desktop_stacking(stacking),
         }
     }

@@ -26,7 +26,8 @@ use std::{
 use serde_json::{Value, json};
 
 use self::layout::Detector;
-use super::ipc::wait;
+use super::ipc::{EventNames, LastRequest, wait};
+use super::layers::LayerSurface;
 use super::reconnect::Backoff;
 use super::{DesktopError, Size, Visibility};
 
@@ -236,11 +237,66 @@ fn ids(value: &Value, limit: usize) -> Result<BTreeSet<u64>, DesktopError> {
     }
     Ok(ids)
 }
-fn connect(path: &Path) -> Result<UnixStream, DesktopError> {
+/// Connects to the event stream.
+pub(crate) fn connect(path: &Path) -> Result<UnixStream, DesktopError> {
     let mut stream = super::ipc::connect_owned(path, "NIRI_SOCKET")?;
     stream.write_all(b"\"EventStream\"\n")?;
     Ok(stream)
 }
+/// The names in the event stream: a line is `{"NAME":DATA}`.
+pub(crate) fn event_names() -> EventNames {
+    EventNames::until(b':')
+}
+
+/// Whether an event may come with a change of the layers. niri announces no
+/// layer surface, but a panel that comes or goes moves the windows, and what is
+/// seen of the wallpaper changes with windows and workspaces.
+pub(crate) fn may_change_layers(name: &[u8]) -> bool {
+    name.starts_with(b"{\"Window") || name.starts_with(b"{\"Workspace")
+}
+
+/// The surfaces of the background layer of `output`, bottom to top; `None`
+/// once `stop` is shut down. niri lists the surfaces of an output in the order
+/// they stand, without their sizes.
+pub(crate) fn background_layer(
+    socket: &Path,
+    output: &str,
+    stop: &UnixStream,
+) -> Result<Option<Vec<LayerSurface>>, DesktopError> {
+    let Some(reply) = super::ipc::request(
+        socket,
+        "NIRI_SOCKET",
+        b"\"Layers\"\n",
+        LastRequest::Announced,
+        LIMIT,
+        stop,
+    )?
+    else {
+        return Ok(None);
+    };
+    parse_layers(&serde_json::from_slice(&reply)?, output).map(Some)
+}
+
+/// The background layer of `output` in the reply to `Layers`.
+fn parse_layers(reply: &Value, output: &str) -> Result<Vec<LayerSurface>, DesktopError> {
+    let malformed = || DesktopError::Message("niri layers malformed".into());
+    reply["Ok"]["Layers"]
+        .as_array()
+        .ok_or_else(malformed)?
+        .iter()
+        .filter(|surface| surface["output"] == output && surface["layer"] == "Background")
+        .map(|surface| {
+            Ok(LayerSurface {
+                namespace: surface["namespace"]
+                    .as_str()
+                    .ok_or_else(malformed)?
+                    .to_owned(),
+                area: None,
+            })
+        })
+        .collect()
+}
+
 pub(crate) struct Monitor {
     stop: UnixStream,
     join: Option<JoinHandle<()>>,

@@ -196,6 +196,17 @@ impl NativeTarget {
         }
     }
 
+    /// The layer surface, when the target has that role.
+    pub(crate) fn layer(&self) -> Option<&LayerSurface> {
+        match &self.repr {
+            Repr::Wayland {
+                role: Role::Background(layer),
+                ..
+            } => Some(layer),
+            Repr::Wayland { .. } | Repr::X11(_) => None,
+        }
+    }
+
     fn wayland_connection(&self) -> &Connection {
         match &self.repr {
             Repr::Wayland { connection, .. } => connection,

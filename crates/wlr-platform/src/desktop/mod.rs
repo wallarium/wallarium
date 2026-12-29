@@ -26,6 +26,8 @@ mod kwin;
 #[cfg(target_os = "linux")]
 mod kwin_script;
 #[cfg(target_os = "linux")]
+pub(crate) mod layers;
+#[cfg(target_os = "linux")]
 mod mutter_idle;
 #[cfg(target_os = "linux")]
 mod niri;
@@ -35,7 +37,7 @@ mod plasma;
 #[path = "plasma_unsupported.rs"]
 mod plasma;
 #[cfg(target_os = "linux")]
-mod reconnect;
+pub(crate) mod reconnect;
 #[cfg(target_os = "linux")]
 mod shell_feed;
 #[cfg(target_os = "linux")]

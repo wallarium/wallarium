@@ -115,6 +115,7 @@ fn candidate_group(
                 activation: None,
                 applied_interval: None,
                 frame_stats: None,
+                desktop_stacking: None,
                 doubt: None,
             }
         })

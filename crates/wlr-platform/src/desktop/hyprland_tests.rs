@@ -184,7 +184,7 @@ fn desktop_hyprland_event_lines_keep_only_bounded_names() {
         "n".repeat(200)
     );
     for split in [1, 3, 64, 65536] {
-        let mut lines = Lines::default();
+        let mut lines = event_names();
         let mut names = Vec::new();
         for chunk in stream.as_bytes().chunks(split) {
             lines.feed(chunk, |name| {

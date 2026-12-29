@@ -135,6 +135,9 @@ pub(crate) enum MemberEvent {
     /// `protocol/status-frame-stats`): the output's own, not the group's.
     /// Status only; grants nothing.
     FrameStats(wlr_platform::FrameStats),
+    /// Where the wallpaper stands among the backgrounds of this member's output.
+    /// Status only; grants nothing.
+    DesktopStacking(wlr_control::protocol::DesktopStacking),
     /// The member reached this step after `Activate`. Status only: it names the
     /// missing step when the presentation gate runs out.
     Reached(PresentStep),
@@ -344,6 +347,7 @@ impl<'members> ExpectedGroup<'members> {
             MemberEvent::MemberFailed(_) => Matched::MemberFailed,
             MemberEvent::FrameInterval { .. } => Matched::FrameInterval,
             MemberEvent::FrameStats(_) => Matched::FrameStats,
+            MemberEvent::DesktopStacking(_) => Matched::DesktopStacking,
             MemberEvent::Reached(_) => Matched::Reached,
         })
     }
@@ -373,6 +377,7 @@ pub(crate) enum Matched {
     FrameInterval,
     /// Status telemetry; no gate depends on it.
     FrameStats,
+    DesktopStacking,
     /// Status telemetry; no gate depends on it.
     Reached,
 }
@@ -496,6 +501,10 @@ impl Message {
                 object(data, &["fps_tenths", "discarded_tenths", "source"])?;
                 MemberEvent::FrameStats(crate::manager::frame_stats_from(data)?)
             }
+            "desktop-stacking" => {
+                object(data, &["manager", "rule", "held", "warnings"])?;
+                MemberEvent::DesktopStacking(crate::manager::desktop_stacking_from(data)?)
+            }
             "reached" => {
                 object(data, &["step"])?;
                 let step = data["step"].as_str().context("missing member step")?;
@@ -564,6 +573,10 @@ impl Message {
                     MemberEvent::FrameStats(stats) => {
                         ("frame-stats", crate::manager::frame_stats_value(*stats))
                     }
+                    MemberEvent::DesktopStacking(stacking) => (
+                        "desktop-stacking",
+                        crate::manager::desktop_stacking_value(stacking),
+                    ),
                     MemberEvent::Reached(step) => ("reached", json!({"step":step.wire()})),
                 };
                 json!({"kind":kind,"member":{"group":address.group.0.get(),"output":address.output,"ticket":ticket_value(address.ticket)},"data":data})
