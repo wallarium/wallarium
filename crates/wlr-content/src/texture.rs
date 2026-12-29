@@ -184,7 +184,7 @@ const FLAG_ALPHA_PRIORITY: u32 = 524_288;
 const FLAG_COMPONENT_MASK: u32 = 0x10_0000;
 /// Spritesheet page bound; the corpus maximum is ten pages.
 const MAX_GIF_PAGES: u32 = 64;
-/// FreeImage id reused by Wallpaper Engine for MP4 payloads (`FIF_MP4 = FIF_WEBP`).
+/// FreeImage id of WebP, reused by Wallpaper Engine for MP4 payloads (`FIF_MP4 = FIF_WEBP`).
 const FIF_MP4: u32 = 35;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -321,6 +321,10 @@ pub(crate) struct Container {
 
 /// Reads the reserved word, the `TEXBxxxx` container magic, the image count
 /// and the container's FreeImage fields that follow [`read_storage_fields`].
+///
+/// # Errors
+/// Rejects truncated input, another container, and a WebP picture, which has
+/// the FreeImage id of an MP4.
 pub(crate) fn read_container(
     reader: &mut Reader<'_>,
     asset: &str,
@@ -341,6 +345,9 @@ pub(crate) fn read_container(
                     return Err(invalid(asset, format!("TEXB0004 video marker {other}")));
                 }
             };
+            if embedded == FIF_MP4 && holds_webp(reader.clone()) {
+                return Err(unsupported(asset, "WebP image inside a TEX"));
+            }
             (3, embedded, mp4 || embedded == FIF_MP4)
         }
         _ => {
@@ -356,6 +363,15 @@ pub(crate) fn read_container(
         embedded,
         video,
     })
+}
+
+/// Whether the first mip after the container fields is a WebP file.
+fn holds_webp(mut reader: Reader<'_>) -> bool {
+    // Mip count, width, height, compression, decompressed and stored length.
+    let fields = reader.take(6 * 4);
+    fields
+        .and_then(|_| reader.take(12))
+        .is_ok_and(|start| image::guess_format(start).ok() == Some(image::ImageFormat::WebP))
 }
 
 /// Whether the header flags or the container declare an MP4 payload.

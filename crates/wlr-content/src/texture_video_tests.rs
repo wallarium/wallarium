@@ -92,6 +92,38 @@ fn payload(tex: &Tex) -> Result<Option<VideoPayload>, ContentError> {
     video_payload(&tex.bytes(), "v.tex", Limits::default())
 }
 
+/// WebP and MP4 have one FreeImage id in a TEX; the bytes tell them apart.
+#[test]
+fn a_webp_picture_in_a_tex_is_refused_as_webp_in_every_slot() {
+    let webp = Tex {
+        flags: CLAMP_UVS,
+        container: b"TEXB0004\0",
+        embedded: 35,
+        payload:
+            b"RIFF\x1a\0\0\0WEBPVP8L\x0d\0\0\0\x2f\0\0\0\x10\x07\x10\x11\x11\x88\x88\xfe\x07\0"
+                .to_vec(),
+        ..Tex::default()
+    };
+    let slot_zero = payload(&webp).unwrap_err();
+    let elsewhere = super::super::decode_texture(&webp.bytes(), "v.tex", Limits::default());
+    for error in [slot_zero, elsewhere.unwrap_err()] {
+        assert!(matches!(error, ContentError::Unsupported { .. }), "{error}");
+        let error = error.to_string();
+        assert!(
+            error.contains("WebP") && !error.contains("video"),
+            "{error}"
+        );
+    }
+    let mp4 = Tex {
+        payload: mp4(),
+        ..webp
+    };
+    assert!(
+        payload(&mp4).unwrap().is_some(),
+        "the same id with MP4 bytes"
+    );
+}
+
 #[test]
 fn texture_video_payload_locates_the_mp4_stream_extents_and_sampling() {
     let tex = Tex::default();

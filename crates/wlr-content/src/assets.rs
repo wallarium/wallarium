@@ -761,6 +761,7 @@ pub(crate) fn validate_name(name: &str) -> Result<(), ContentError> {
     Ok(())
 }
 
+#[derive(Clone)]
 pub(crate) struct Reader<'a> {
     data: &'a [u8],
     pub pos: usize,
