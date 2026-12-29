@@ -89,6 +89,12 @@ undocumented_unsafe_blocks = "deny"
 [patch.crates-io]
 libpulse-binding = { path = "vendor/libpulse-binding" }
 
+# File and line in backtraces and perf, without the types and variables: a debug build of the
+# workspace with its tests takes 12 GB instead of 29 and links faster. For a debugger session
+# set CARGO_PROFILE_DEV_DEBUG=full.
+[profile.dev]
+debug = "line-tables-only"
+
 # Shipped binaries: whole-program inlining across crates and symbols good enough
 # for perf/backtraces (file:line), without full debuginfo size. Frame pointers come
 # from .cargo/config.toml. `panic = "abort"` is deliberately absent: FFI callbacks

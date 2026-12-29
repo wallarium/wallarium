@@ -5,4 +5,6 @@
 # Note: a RUSTFLAGS environment variable replaces this list entirely; add
 # `-C force-frame-pointers=yes` to it when setting one.
 [build]
-rustflags = ["-C", "force-frame-pointers=yes"]
+# A string, not a list: Cargo joins the lists of nested directories, so a worktree inside
+# the main checkout would pass the flag twice and share no compiled dependency with it.
+rustflags = "-C force-frame-pointers=yes"
