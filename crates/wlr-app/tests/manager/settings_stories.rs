@@ -71,6 +71,14 @@ fn fps(output: &str, value: u32) -> Change {
     setting(output, MonitorSetting::Fps(Fps::cap(value)))
 }
 
+/// A shows the first wallpaper, B nothing.
+fn one_monitor() -> Story {
+    let mut story = Story::new(|world| file(&place(&world.good[0]), &place(&world.good[0])));
+    story.change(choice(&["B"], "none"));
+    story.run(50);
+    story
+}
+
 fn choice(outputs: &[&str], wallpaper: &str) -> serde_json::Value {
     json!({"monitors": [{"outputs": outputs, "set": {"wallpaper": wallpaper}}]})
 }
@@ -238,6 +246,60 @@ impl Story {
             .map_or(wlr_control::protocol::Assignment::DEFAULT_FPS, |fps| {
                 u32::try_from(fps).unwrap()
             })
+    }
+
+    /// The process that takes A over has its frame up, the old one has left, and
+    /// it does nothing any more. Returns its pid.
+    fn hangs_after_the_handoff(&mut self) -> u32 {
+        for _ in 0..400 {
+            self.run(1);
+            let Some(next) = self.world.fixture.server.candidates.get("A") else {
+                continue;
+            };
+            let (pid, stage) = (next.owned.id(), next.stage);
+            if matches!(stage, Stage::RetiringOld | Stage::Confirming) {
+                self.hangs(pid);
+            }
+            if stage == Stage::Confirming {
+                return pid;
+            }
+        }
+        panic!("the old wallpaper never left");
+    }
+
+    /// Process `pid` says nothing more and does not hear a stop.
+    fn hangs(&mut self, pid: u32) {
+        self.world.processes.get_mut(&pid).unwrap().silent = usize::MAX;
+        self.world.deaf.insert(pid);
+    }
+
+    /// The hung process `pid` closes its channel: the service gives it up.
+    fn hangs_up(&mut self, pid: u32) {
+        let process = self.world.processes.get_mut(&pid).unwrap();
+        process.peer = UnixStream::pair().unwrap().0;
+        process.hung_up = true;
+        self.run(20);
+    }
+
+    /// `output` shows `wallpaper`, and nothing says otherwise. `rejected`: the
+    /// choice its status reports as refused.
+    fn came_to(&mut self, output: &str, wallpaper: &str, rejected: Option<&str>) {
+        assert!(
+            self.shows(output, wallpaper),
+            "{:?}",
+            self.world.shows(output)
+        );
+        assert_eq!(self.in_file(output).0, wallpaper);
+        let status = self.world.server().wire_status(&mut Default::default());
+        let said = status.outputs.iter().find(|said| said.name == output);
+        let said = said.expect("the monitor is known");
+        assert_eq!(said.stage, wlr_control::protocol::Stage::Active);
+        assert_eq!(said.wallpaper.as_deref(), Some(wallpaper));
+        let refused = said.last_rejected.as_ref();
+        assert_eq!(refused.map(|last| &*last.project), rejected);
+        if rejected.is_none() {
+            assert_eq!(said.last_failure, None, "it is about another wallpaper");
+        }
     }
 
     fn text(&self) -> String {
@@ -909,44 +971,175 @@ fn a_failed_change_leaves_the_choice_before_it() {
 /// back, and nothing says that the chosen one shows: not the file, not the status.
 #[test]
 fn a_choice_killed_after_the_handoff_is_undone() {
-    let mut story = Story::new(|world| file(&place(&world.good[0]), &place(&world.good[0])));
+    let mut story = one_monitor();
     let (first, second) = (place(&story.world.good[0]), place(&story.world.good[1]));
-    story.change(choice(&["B"], "none"));
-    story.run(50);
     story.change(choice(&["A"], &second));
-    let candidate = |story: &mut Story, stage| {
-        let reached = (0..400).find_map(|_| {
-            story.run(1);
-            let candidate = story.world.fixture.server.candidates.get("A")?;
-            (candidate.stage == stage).then(|| candidate.owned.id())
-        });
-        reached.unwrap_or_else(|| panic!("never {stage:?}"))
-    };
-    let pid = candidate(&mut story, Stage::RetiringOld);
-    story.world.processes.get_mut(&pid).unwrap().silent = usize::MAX;
-    assert_eq!(candidate(&mut story, Stage::Confirming), pid);
-    // It hangs up, and its end is seen only later: until then one more try is due.
-    story.world.deaf.insert(pid);
-    let process = story.world.processes.get_mut(&pid).unwrap();
-    process.peer = UnixStream::pair().unwrap().0;
-    process.hung_up = true;
-    story.run(50);
+    let pid = story.hangs_after_the_handoff();
+    // It is given up, and its end is seen only later: until then one more try is due.
+    story.hangs_up(pid);
     assert!(story.world.server().retry_armed("A"));
     story.world.end(pid, rustix::process::Signal::KILL);
     story.run(900);
+    story.came_to("A", &first, Some(&second));
+}
 
-    assert!(story.shows("A", &first), "{:?}", story.world.shows("A"));
-    assert_eq!(story.in_file("A").0, first);
-    let status = story.world.server().wire_status(&mut Default::default());
-    let output = status.outputs.iter().find(|output| output.name == "A");
-    let output = output.expect("the monitor is known");
-    assert_eq!(output.stage, wlr_control::protocol::Stage::Active);
-    assert_eq!(output.wallpaper.as_deref(), Some(&*first));
-    let rejected = output
-        .last_rejected
-        .as_ref()
-        .expect("the choice is refused");
-    assert_eq!(rejected.project, second);
+/// What a person wants instead of a wallpaper whose process hangs after the old one
+/// left the screen.
+#[derive(Clone, Copy, Debug)]
+enum Instead {
+    /// Chosen in the window or by `change`.
+    Chosen,
+    /// Written into the file.
+    Written,
+}
+
+impl Instead {
+    const BOTH: [Self; 2] = [Self::Chosen, Self::Written];
+
+    fn want(self, story: &mut Story, output: &str, other: &str) {
+        match self {
+            Self::Chosen => story.change(choice(&[output], other)),
+            Self::Written => {
+                story.save(&[wallpaper(output, other)]);
+                story.read_all();
+            }
+        }
+    }
+}
+
+/// The chosen wallpaper hangs after the old one left. Another one, or the old one
+/// again, is wanted before it is given up, or before its end is seen. How the hung
+/// process ends says nothing about that one: it is shown and stays in the file.
+#[test]
+fn a_wallpaper_wanted_instead_of_a_hung_one_is_shown() {
+    for instead in Instead::BOTH {
+        for back in [false, true] {
+            for given_up_before in [false, true] {
+                let mut story = one_monitor();
+                let third = video(&story.world, "third");
+                let (first, second) = (place(&story.world.good[0]), place(&story.world.good[1]));
+                let other = if back { first } else { third };
+                story.change(choice(&["A"], &second));
+                let pid = story.hangs_after_the_handoff();
+                if given_up_before {
+                    story.hangs_up(pid);
+                }
+                instead.want(&mut story, "A", &other);
+                story.run(20);
+                if !given_up_before {
+                    story.hangs_up(pid);
+                }
+                let what = format!("{instead:?}, back {back}, given up {given_up_before}");
+                story.world.end(pid, rustix::process::Signal::KILL);
+                story.run(900);
+                eprintln!("{what}");
+                // The file names the old one until the change is over, so writing it
+                // there asks for nothing: the choice is refused for its own fault.
+                let refused = back && matches!(instead, Instead::Written);
+                story.came_to("A", &other, refused.then_some(&*second));
+            }
+        }
+    }
+}
+
+/// The wallpaper wanted instead fails by itself: it is the one taken back, with its
+/// own reason.
+#[test]
+fn a_bad_choice_instead_of_a_hung_one_fails_for_its_own_reason() {
+    let mut story = one_monitor();
+    let (second, broken) = (place(&story.world.good[1]), place(&story.world.broken));
+    story.change(choice(&["A"], &second));
+    let pid = story.hangs_after_the_handoff();
+    story.change(choice(&["A"], &broken));
+    story.hangs_up(pid);
+    story.world.end(pid, rustix::process::Signal::KILL);
+    story.run(900);
+    // What was chosen before it is tried again, and shows this time.
+    story.came_to("A", &second, Some(&broken));
+    let rejected = story.world.server().rejections.wire("A").unwrap();
+    assert!(rejected.message.contains("cannot be read"), "{rejected:?}");
+}
+
+/// Another monitor gets another wallpaper meanwhile. Each has its own end.
+#[test]
+fn a_hung_choice_says_nothing_about_another_monitor() {
+    for instead in Instead::BOTH {
+        let mut story = one_monitor();
+        let (first, second) = (place(&story.world.good[0]), place(&story.world.good[1]));
+        let third = video(&story.world, "third");
+        story.change(choice(&["A"], &second));
+        let pid = story.hangs_after_the_handoff();
+        instead.want(&mut story, "B", &third);
+        story.hangs_up(pid);
+        story.world.end(pid, rustix::process::Signal::KILL);
+        story.run(900);
+        eprintln!("{instead:?}");
+        story.came_to("A", &first, Some(&second));
+        story.came_to("B", &third, None);
+    }
+}
+
+/// The person stops the monitor instead: the choice stays for the next start.
+#[test]
+fn a_hung_choice_that_is_stopped_stays() {
+    let mut story = one_monitor();
+    let second = place(&story.world.good[1]);
+    story.change(choice(&["A"], &second));
+    let pid = story.hangs_after_the_handoff();
+    story.world.stop(&["A"]).unwrap();
+    story.hangs_up(pid);
+    story.world.end(pid, rustix::process::Signal::KILL);
+    story.run(900);
+    assert!(!story.runs("A") && story.world.shows("A").is_none());
+    assert_eq!(story.in_file("A").0, second);
+    assert!(story.world.server().rejections.wire("A").is_none());
+    story.world.start().unwrap();
+    story.run(900);
+    story.came_to("A", &second, None);
+}
+
+/// Two monitors share the process that hangs while the old one leaves, and one of
+/// them gets another wallpaper.
+#[test]
+fn a_wallpaper_wanted_instead_of_a_hung_shared_one_is_shown() {
+    // The old process leaves before the new one is given up, or after.
+    for (instead, lingers) in [
+        (Instead::Chosen, 30),
+        (Instead::Chosen, 300),
+        (Instead::Written, 30),
+        (Instead::Written, 300),
+    ] {
+        let mut story = Story::new(|world| file(&place(&world.good[0]), &place(&world.good[0])));
+        let (first, second) = (place(&story.world.good[0]), place(&story.world.good[1]));
+        let third = video(&story.world, "third");
+        story.world.lingers = lingers;
+        story.change(choice(&["A", "B"], &second));
+        let next = |story: &mut Story| {
+            story.run(1);
+            let mut groups = story.world.fixture.server.group_candidates.values();
+            let next =
+                groups.find(|group| group.candidate_phase == Some(CandidatePhase::RetiringOld))?;
+            Some(next.worker.owned.id())
+        };
+        let pid = (0..400).find_map(|_| next(&mut story));
+        let pid = pid.expect("the old process leaves for a shared one");
+        story.hangs(pid);
+        instead.want(&mut story, "A", &third);
+        story.hangs_up(pid);
+        story.world.end(pid, rustix::process::Signal::KILL);
+        story.run(900);
+        eprintln!("{instead:?}, the old one lingers {lingers}");
+        story.came_to("A", &third, None);
+        // B still wants what hung, and a process of its own shows that. An edit of the
+        // file takes the whole change back: there B has the wallpaper of the file.
+        let on_b = match instead {
+            Instead::Chosen => &second,
+            Instead::Written => &first,
+        };
+        assert!(story.shows("B", on_b), "{:?}", story.world.shows("B"));
+        assert_eq!(story.in_file("B").0, *on_b);
+        assert!(story.world.server().rejections.wire("B").is_none());
+    }
 }
 
 /// Each monitor of an undone change says so, also where a rate has followed at once,

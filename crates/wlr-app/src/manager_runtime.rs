@@ -2142,20 +2142,6 @@ impl Worker {
         }
     }
 
-    fn record_candidate_failure(
-        &self,
-        state: &mut Manager,
-        code: ProblemCode,
-        reason: &str,
-    ) -> Result<()> {
-        let exhausted = code == ProblemCode::ResourceExhausted;
-        state.failed(&self.output, code, reason)?;
-        if exhausted {
-            self.exhaustion_recorded.set(true);
-        }
-        Ok(())
-    }
-
     fn record_quarantined_exhaustion(
         &self,
         state: &mut Manager,
@@ -6271,7 +6257,7 @@ impl Server {
                     );
                 }
                 let (code, diagnostic) = worker.failure(ProblemCode::ActivationFailed, reason);
-                worker.record_candidate_failure(&mut self.state, code, &diagnostic)
+                self.record_candidate_failure(&worker, code, &diagnostic)
             } else if let Err(error) = result {
                 let failed = bounded(&error);
                 // A refusal already reported before escalation still owns
@@ -6330,8 +6316,8 @@ impl Server {
                             self.fail_transaction(&subject, code, &failure_diagnostic);
                         }
                         let outcome = self.state.stopped(&name).and_then(|()| {
-                            worker.record_candidate_failure(
-                                &mut self.state,
+                            self.record_candidate_failure(
+                                &worker,
                                 failure_code,
                                 &failure_diagnostic,
                             )
@@ -6346,6 +6332,10 @@ impl Server {
                         // `manager/retry-once-after-destructive-retirement`).
                         // A lost compositor is no fault of the assignment: it
                         // takes the ordinary bounded restart.
+                        // What is wanted since is no part of this: it starts when
+                        // this process is gone.
+                        let request = worker.ticket.request;
+                        let earlier = self.runs_an_earlier_try(request, &name);
                         let retry = if self.failed_for_the_display(&worker) {
                             self.recovery.failed_active(&worker);
                             self.restart_pending(&name)
@@ -6357,7 +6347,7 @@ impl Server {
                                 && self.recovery.proves_extinction(worker.ticket)
                                 && !self.output_held_by_group(&name)
                                 && self.desired_group_of(&name).is_none()
-                                && self.arm_retry(&name)
+                                && self.arm_retry(request, &name)
                         };
                         if audio_handoff {
                             self.fail_audio_handoff_transaction(
@@ -6365,7 +6355,7 @@ impl Server {
                                 worker.transaction_revision,
                                 reason,
                             );
-                        } else if carries_sound {
+                        } else if carries_sound && !earlier {
                             self.fail_transaction(&subject, code, reason);
                         }
                         self.store_owed |= withdrawal_started;
@@ -6376,8 +6366,12 @@ impl Server {
                             Ok(()) // Recorded with the quarantine below.
                         } else {
                             self.state.cancel_ticket(&name, worker.ticket);
-                            if retry {
-                                self.state.failed(&name, failure_code, &failure_diagnostic)
+                            if earlier || retry {
+                                self.record_candidate_failure(
+                                    &worker,
+                                    failure_code,
+                                    &failure_diagnostic,
+                                )
                             } else {
                                 self.stop_launches(
                                     &name,
@@ -6389,6 +6383,8 @@ impl Server {
                         };
                         let disposition = if outcome.is_err() {
                             "failed to record recovery-required after destructive handoff failure"
+                        } else if earlier {
+                            "another wallpaper is wanted since"
                         } else if retry {
                             "automatic retry after previous wallpaper retirement already started"
                         } else if irreversible {
@@ -6401,8 +6397,8 @@ impl Server {
                         // A separate process next to a Shared member holds the
                         // candidate slot; the member keeps the running one.
                         self.state.cancel_ticket(&name, worker.ticket);
-                        let failed = worker.record_candidate_failure(
-                            &mut self.state,
+                        let failed = self.record_candidate_failure(
+                            &worker,
                             failure_code.clone(),
                             &failure_diagnostic,
                         );
@@ -6560,8 +6556,9 @@ impl Server {
             let diagnostic = worker.retirement_diagnostic(unexpected);
             let (code, diagnostic) = worker.failure(ProblemCode::ProcessExited, &diagnostic);
             self.state.cancel_ticket(name, worker.ticket);
-            if self.shows_an_earlier_try(name, worker) || self.restart_pending(name) {
-                self.state.failed(name, code, &diagnostic)?;
+            let request = worker.ticket.request;
+            if self.runs_an_earlier_try(request, name) || self.restart_pending(name) {
+                self.record_failure(request, name, code, &diagnostic)?;
             } else {
                 self.stop_launches(name, attempt::StopKind::Repeats, code, &diagnostic)?;
             }
@@ -6600,10 +6597,24 @@ impl Server {
         Ok(unconfirmed)
     }
 
+    fn record_candidate_failure(
+        &mut self,
+        worker: &Worker,
+        code: ProblemCode,
+        reason: &str,
+    ) -> Result<()> {
+        let exhausted = code == ProblemCode::ResourceExhausted;
+        self.record_failure(worker.ticket.request, &worker.output, code, reason)?;
+        if exhausted {
+            worker.exhaustion_recorded.set(true);
+        }
+        Ok(())
+    }
+
     /// `worker` of `name` ended by itself and no restart follows: only a command
     /// starts its wallpaper again.
     fn end_without_restart(&mut self, name: &str, worker: &Worker) {
-        if self.shows_an_earlier_try(name, worker) || self.launch_blocked(name) {
+        if self.runs_an_earlier_try(worker.ticket.request, name) || self.launch_blocked(name) {
             return;
         }
         let reason = worker.retirement_diagnostic("active worker ended unexpectedly");
@@ -6612,14 +6623,6 @@ impl Server {
         if let Some(attempts) = self.attempts_of(name) {
             attempts.halt(attempt::StopKind::Launch, problem);
         }
-    }
-
-    /// `worker` was started for a wallpaper that `name` no longer wants: its end
-    /// says nothing about the wanted one.
-    fn shows_an_earlier_try(&self, name: &str, worker: &Worker) -> bool {
-        let number = self.try_of(worker.ticket.request, name);
-        let wanted = self.attempts.get(name).map(attempt::Attempts::number);
-        number.is_some() && wanted.is_some() && number != wanted
     }
 
     /// The candidate of `name` failed before the old wallpaper retired: the saved
@@ -6712,7 +6715,7 @@ impl Server {
         } else if worker.stop_failures.unrecorded()
             || (code == ProblemCode::ResourceExhausted && !worker.exhaustion_recorded.get())
         {
-            worker.record_candidate_failure(&mut self.state, code, &diagnostic)
+            self.record_candidate_failure(worker, code, &diagnostic)
         } else {
             Ok(())
         };
@@ -6740,7 +6743,7 @@ impl Server {
         }
         self.doubt_end(worker.ticket.request, code.clone(), reason);
         self.state.cancel_ticket(name, worker.ticket);
-        self.state.failed(name, code, reason)
+        self.record_failure(worker.ticket.request, name, code, reason)
     }
 
     fn quarantine_candidate(&mut self, mut worker: Worker) {
@@ -6837,7 +6840,7 @@ impl Server {
             self.doubt_end(request, code.clone(), reason);
         }
         self.state.cancel_ticket(name, worker.ticket);
-        self.state.failed(name, code, reason)?;
+        self.record_failure(request, name, code, reason)?;
         if !waiting_for_scope {
             self.stop_armed_retry(name);
             // One a command has answered for bounds that command's wait itself.

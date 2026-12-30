@@ -24,6 +24,11 @@ impl GroupGeneration {
             NonZeroU64::new(request).context("zero group generation")?,
         ))
     }
+
+    /// The request of its process.
+    pub(crate) fn request(self) -> u64 {
+        self.0.get()
+    }
 }
 
 /// What an activated member reaches one after another on its way to the confirmed frame.

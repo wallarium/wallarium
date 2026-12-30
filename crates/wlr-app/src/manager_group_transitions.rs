@@ -766,7 +766,8 @@ impl Server {
     pub(super) fn fail_shared_member_handoff(&mut self, address: &MemberAddress) -> Result<()> {
         let code = wlr_control::protocol::ProblemCode::CleanupUnconfirmed;
         self.state.cancel_ticket(&address.output, address.ticket);
-        self.record_member_failure(&address.output, code, MEMBER_DETACH_TIMEOUT)?;
+        let request = address.group.request();
+        self.record_member_failure(request, &address.output, code, MEMBER_DETACH_TIMEOUT)?;
         self.fail_recovery_blocked_commit(&address.output, MEMBER_DETACH_TIMEOUT);
         Ok(())
     }

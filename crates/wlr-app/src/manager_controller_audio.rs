@@ -1246,12 +1246,12 @@ impl Server {
             slot.stop();
             return Ok(true);
         }
-        self.stop_launches(
-            name,
-            super::attempt::StopKind::Repeats,
-            wlr_control::protocol::ProblemCode::AudioFailed,
-            &reason,
-        )?;
+        let code = wlr_control::protocol::ProblemCode::AudioFailed;
+        if self.runs_an_earlier_try(slot.request, name) {
+            self.record_failure(slot.request, name, code, &reason)?;
+        } else {
+            self.stop_launches(name, super::attempt::StopKind::Repeats, code, &reason)?;
+        }
         self.state.cancel(name);
         if let Some(revision) = visual_handoff {
             self.fail_audio_handoff_transaction(name, revision, &reason);

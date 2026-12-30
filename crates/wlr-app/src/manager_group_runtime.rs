@@ -3434,6 +3434,13 @@ impl Server {
             let failed = Leave::failed(&group.worker);
             let _ = group.stop(failed);
         }
+        let request = group.worker.ticket.request;
+        // Asked now: a rollback below makes another try the wanted one.
+        let names = group.members.iter().map(|one| &one.expected.address.output);
+        let earlier: BTreeSet<String> = names
+            .filter(|name| self.runs_an_earlier_try(request, name))
+            .cloned()
+            .collect();
         let mut result = Ok(());
         let mut rolled_back = false;
         let mut blocked = false;
@@ -3575,8 +3582,8 @@ impl Server {
                 // its own failure (decision `manager/rollback-before-first-frame`).
                 self.state
                     .cancel_ticket(name, member.expected.address.ticket);
-                self.record_member_failure(name, code.clone(), &reason)
-            } else if blocked {
+                self.record_member_failure(request, name, code.clone(), &reason)
+            } else if blocked && !earlier.contains(name) {
                 // Another plan of the same wallpaper would repeat it: the
                 // stop belongs to the output and outlives the process.
                 self.state
@@ -3589,7 +3596,7 @@ impl Server {
                 // its deadline.
                 self.state
                     .cancel_ticket(name, member.expected.address.ticket);
-                self.record_member_failure(name, code.clone(), &reason)
+                self.record_member_failure(request, name, code.clone(), &reason)
             };
             result = crate::web::finish(result, marked);
         }
@@ -3597,11 +3604,17 @@ impl Server {
     }
     /// The last failure of `name` is that of its Shared process, unless a stop
     /// of the output's own launches names another.
-    fn record_member_failure(&mut self, name: &str, code: ProblemCode, reason: &str) -> Result<()> {
+    fn record_member_failure(
+        &mut self,
+        request: u64,
+        name: &str,
+        code: ProblemCode,
+        reason: &str,
+    ) -> Result<()> {
         if self.launch_stop(name).is_some() {
             return Ok(());
         }
-        self.state.failed(name, code, reason)
+        self.record_failure(request, name, code, reason)
     }
     pub(super) fn spawn_group(&mut self, specification: GroupSpecification) -> Result<()> {
         let group = self.launch_generation(specification, None, false)?;
@@ -3883,6 +3896,7 @@ impl Server {
             });
             let code = first.code.clone();
             let first = first.message.clone().unwrap_or_default();
+            let request = group.worker.ticket.request;
             let names: Vec<_> = group
                 .members
                 .iter()
@@ -3890,7 +3904,8 @@ impl Server {
                 .map(|member| member.expected.address.output.clone())
                 .collect();
             for name in names {
-                self.record_member_failure(&name, code.clone(), reason.unwrap_or(&first))?;
+                let reason = reason.unwrap_or(&first);
+                self.record_member_failure(request, &name, code.clone(), reason)?;
             }
         } else if let Some(shared) = &self.shared_desired {
             for specification in shared.specifications() {
@@ -4085,10 +4100,11 @@ impl Server {
                 error.code.clone()
             });
         group.error = Some(crate::manager::problem(code.clone(), diagnostic));
+        let request = group.worker.ticket.request;
         for member in &group.members {
             let address = &member.expected.address;
             if !member_detached(member) && self.state.outputs.contains_key(&address.output) {
-                self.record_member_failure(&address.output, code.clone(), diagnostic)?;
+                self.record_member_failure(request, &address.output, code.clone(), diagnostic)?;
             }
         }
         Ok(())
@@ -5256,7 +5272,7 @@ impl Server {
                 }
                 self.state
                     .cancel_ticket(&name, member.expected.address.ticket);
-                self.record_member_failure(&name, code, reason)?;
+                self.record_member_failure(group.worker.ticket.request, &name, code, reason)?;
             } else if group.candidate_phase.is_none() {
                 let reason = format!(
                     "member presentation gate timed out, retiring only this member: {}",

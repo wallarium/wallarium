@@ -58,8 +58,8 @@ pub(super) struct Attempt {
     gpu_lost: Option<Instant>,
 }
 
-/// Which try of its output a process was started for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Which try of its output a process was started for. A later try has a greater one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct AttemptNumber(u64);
 
 impl AttemptNumber {
@@ -791,12 +791,45 @@ impl Server {
 
 /// The restarts the manager does by itself.
 impl Server {
-    /// The candidate of `name` failed after the previous wallpaper was taken off:
+    /// Process `request` of `name` failed after the previous wallpaper was taken off:
     /// one more try, once every process before it is proven gone (decision
-    /// `manager/retry-once-after-destructive-retirement`). `false`: it was spent.
-    pub(super) fn arm_retry(&mut self, name: &str) -> bool {
+    /// `manager/retry-once-after-destructive-retirement`). `false`: it was spent, or
+    /// another try is wanted since.
+    pub(super) fn arm_retry(&mut self, request: u64, name: &str) -> bool {
+        let Some(number) = self.try_of(request, name) else {
+            return false;
+        };
         self.attempts_of(name)
-            .is_some_and(|attempts| attempts.retry(attempts.number(), Instant::now()))
+            .is_some_and(|attempts| attempts.retry(number, Instant::now()))
+    }
+
+    /// Another try of `name` is wanted since process `request` was started: how it
+    /// ends says nothing about what is wanted now (decision
+    /// `manager/given-up-choice-is-undone`).
+    pub(super) fn runs_an_earlier_try(&self, request: u64, name: &str) -> bool {
+        let wanted = self.attempts.get(name).map(Attempts::number);
+        self.try_of(request, name)
+            .zip(wanted)
+            .is_some_and(|(number, wanted)| number < wanted)
+    }
+
+    /// Process `request` of `name` failed: the last failure of the output. That of an
+    /// earlier try is told until the wanted wallpaper shows.
+    pub(super) fn record_failure(
+        &mut self,
+        request: u64,
+        name: &str,
+        code: ProblemCode,
+        reason: &str,
+    ) -> Result<()> {
+        self.state.failed(name, code, reason)?;
+        if self.runs_an_earlier_try(request, name)
+            && let Some(output) = self.state.outputs.get_mut(name)
+        {
+            output.failure_before = output.last_failure.clone();
+            self.store_owed = true;
+        }
+        Ok(())
     }
 
     /// The wanted wallpaper of `name` shows. `true`: by the one retry.
@@ -983,8 +1016,8 @@ impl Server {
         }
     }
 
-    /// The process of try `number` failed before its first frame and there is
-    /// nothing to go back to. A wallpaper that has shown only fails once more,
+    /// The process of the wanted try failed before its first frame on `name` and there
+    /// is nothing to go back to. A wallpaper that has shown only fails once more,
     /// and `shared`: runs separately until its next try.
     pub(super) fn refuse_try(
         &mut self,

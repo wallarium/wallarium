@@ -1202,12 +1202,12 @@ impl Server {
             // recorded above says more than the receipt does.
             let reason = proofs.iter().rev().find_map(|proof| {
                 let generation = &self.recovery.generations[&proof.request];
-                generation
+                let reason = generation
                     .retirement_observation
                     .as_ref()
                     .filter(|_| clean_exit(proof.clean, proof.exit.as_ref()))
-                    .or(generation.failure.as_ref())
-                    .cloned()
+                    .or(generation.failure.as_ref())?;
+                Some((proof.request, reason.clone()))
             });
             let recorded = self
                 .state
@@ -1221,9 +1221,10 @@ impl Server {
             );
             // An end nobody told about still has its receipt.
             let unrecorded = proofs.last().filter(|_| recorded.is_none());
-            let reason = reason.or_else(|| unrecorded.map(|proof| proof.failure.clone()));
-            if let Some(reason) = reason {
-                self.state.failed(&name, code, &reason)?;
+            let reason =
+                reason.or_else(|| unrecorded.map(|proof| (proof.request, proof.failure.clone())));
+            if let Some((request, reason)) = reason {
+                self.record_failure(request, &name, code, &reason)?;
             }
         }
         if !self.recovery.shutdown_started() {
