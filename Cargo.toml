@@ -66,7 +66,7 @@ slint = { version = "=1.19.0", default-features = false, features = ["std", "com
 slint-build = "=1.19.0"
 ksni = { version = "=0.3.7", default-features = false, features = ["blocking", "async-io"] }
 # Already in the graph through ksni; used directly for NameHasOwner/NameOwnerChanged (decision `gui/zbus-direct-dependency`).
-zbus = { version = "=5.19.1", default-features = false, features = ["async-io", "blocking-api"] }
+zbus = { version = "=5.19.2", default-features = false, features = ["async-io", "blocking-api"] }
 # Already in zbus's graph. The MPRIS observer uses cancellable deadlines and stream waits.
 async-io = "=2.6.0"
 futures-lite = { version = "=2.6.1", default-features = false, features = ["std"] }
