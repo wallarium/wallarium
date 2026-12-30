@@ -6757,8 +6757,9 @@ impl Server {
     /// that proof is all that releases it ([`Self::release_quarantined_worker`]).
     /// The scopes are looked at after the processes, so the proof can come first,
     /// while a handoff still keeps the worker. Then nothing is left to wait for.
+    /// A living process always has its generation: the proof needs the reaped root.
     fn quarantine(&mut self, worker: Worker) {
-        if worker.exit.is_none() || self.recovery.has_generation(worker.ticket.request) {
+        if self.recovery.has_generation(worker.ticket.request) {
             self.quarantine.push(worker);
         }
     }

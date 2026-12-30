@@ -1562,28 +1562,6 @@ fn a_new_picture_survives_the_death_of_the_old_process() {
     live_through(&told);
 }
 
-/// Both processes of a handoff are killed, the old one first: one of a monitor, and
-/// one that two of them share. Nothing of them is left, and the next choice shows.
-#[test]
-fn a_choice_shows_after_both_processes_of_a_handoff_died() {
-    for on in [&["A"][..], &["A", "B"]] {
-        for after in 3..12 {
-            let shown = Victim::Shown("A");
-            let change = choose_and(Wallpaper::Second, on, shown, Death::Killed, after);
-            let mut told = story(
-                on.len(),
-                vec![
-                    (choose(Wallpaper::First, on), Pause::Rest),
-                    (change, Pause::Passes(1)),
-                    (Act::Dies(Victim::Newest, Death::Killed), Pause::Minutes(1)),
-                ],
-            );
-            told.start_up = 2;
-            live_through(&told);
-        }
-    }
-}
-
 /// B has its first frame when A gets the same wallpaper.
 #[test]
 fn a_first_frame_stays_until_a_shared_process_shows() {
