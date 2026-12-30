@@ -9853,6 +9853,37 @@ fn destructive_candidate_failure_without_confirmed_cleanup_does_not_retry() {
     );
 }
 
+/// The first choice was not started yet when the second one failed, and it comes back
+/// with its own, smaller number. The failure is that of the last choice, and the
+/// status keeps telling it when the first one shows.
+#[test]
+fn a_choice_that_comes_back_keeps_the_failure_of_the_later_one() {
+    let mut fixture = Fixture::new();
+    let first = fixture.scene_assignment("A");
+    let mut second = fixture.scene_assignment("second");
+    second.output = "A".into();
+    fixture.install(vec![first.clone()]);
+    let key = super::topology_refusals::refusal_key;
+    let server = &mut fixture.server;
+    let ticket = prepare_independent_ticket(server, second.clone());
+    server.recovery.test_hold_unfenced_generation("A", ticket);
+    server.attempts_of("A").unwrap();
+    server.desired.insert("A".into(), second.clone());
+    server.attempts_of("A").unwrap().choose(key(&second));
+    server.begin_tries(ticket.request, &["A".to_owned()]);
+    server.desired.insert("A".into(), first.clone());
+    server.attempts_of("A").unwrap().go_back(key(&first));
+    assert!(!server.runs_an_earlier_try(ticket.request, "A"));
+    let code = ProblemCode::ProcessExited;
+    server
+        .record_failure(ticket.request, "A", code, "the second one")
+        .unwrap();
+    server.wallpaper_shown("A");
+    let told = server.state.outputs["A"].last_failure.as_ref();
+    let told = told.and_then(|problem| problem.message.as_deref());
+    assert_eq!(told, Some("the second one"));
+}
+
 /// A stop cannot fail because its process is gone already. A living one that does
 /// not hear it is an error.
 #[test]

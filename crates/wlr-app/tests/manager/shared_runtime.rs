@@ -5933,6 +5933,26 @@ fn shared_failure_before_the_first_frame_without_an_episode_is_visible() {
     }
 }
 
+/// A got another try before the process failed that was to show it and B: only the
+/// wallpaper of B is stopped.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_shared_failure_stops_only_the_tries_it_ran_for() {
+    let mut fixture = restart_fixture();
+    let mut group = fixture.group.take().unwrap();
+    group.worker.stage = Stage::Preparing;
+    let server = &mut fixture.base.server;
+    let request = group.worker.ticket.request;
+    server.begin_tries(request, &["A", "B"].map(String::from));
+    let wanted = crate::manager_runtime::topology_refusals::refusal_key(&server.desired["A"]);
+    server.attempts_of("A").unwrap().choose(wanted);
+    server
+        .fail_group(&mut group, "it cannot be read".into(), None)
+        .unwrap();
+    assert!(server.launch_stop("A").is_none());
+    assert!(server.launch_stop("B").is_some());
+}
+
 /// Every command name the peer of a worker has received so far.
 #[cfg(target_os = "linux")]
 fn received_commands(peer: &mut UnixStream) -> Vec<String> {

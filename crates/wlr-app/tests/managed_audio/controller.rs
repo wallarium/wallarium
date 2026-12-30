@@ -777,6 +777,40 @@ fn an_independent_sound_candidate_failure_rolls_the_change_back_at_once() {
     assert_eq!(failed.len(), 1, "{:?}", server.events);
 }
 
+/// The sound of a wallpaper breaks as it hands over. It stops that wallpaper, and
+/// none that was chosen since.
+#[test]
+fn a_broken_sound_stops_only_the_wallpaper_it_played_for() {
+    for chosen_since in [false, true] {
+        let mut fixture = Fixture::new();
+        let assignment = fixture.assignment("A");
+        fixture.install(vec![assignment.clone()]);
+        let server = &mut fixture.server;
+        server.enabled.insert("A".into());
+        let ticket = Ticket {
+            request: 9,
+            connection: 9,
+        };
+        server.recovery.test_hold_unfenced_generation("A", ticket);
+        server.begin_tries(9, &["A".to_owned()]);
+        if chosen_since {
+            let wanted = crate::manager_runtime::topology_refusals::refusal_key(&assignment);
+            server.attempts_of("A").unwrap().choose(wanted);
+        }
+        let (output, _events, _commands) = audio::Output::cpu_channel();
+        let mut slot = slot(output, &assignment, 9);
+        slot.phase = Phase::AwaitCut;
+        let fault = anyhow::anyhow!("the cut came too late");
+        server.fail_audio_slot("A", &mut slot, &fault).unwrap();
+        assert_eq!(server.launch_stop("A").is_none(), chosen_since);
+        let told = server.state.outputs["A"].last_failure.as_ref();
+        assert_eq!(
+            told.unwrap().code,
+            wlr_control::protocol::ProblemCode::AudioFailed
+        );
+    }
+}
+
 /// Review K3 NB3: the rollback after a sound candidate failure cannot be
 /// saved. The sound still moves to cancelling its candidate and the change
 /// ends with its one `failed`; the failure is not the slot's, so the old
