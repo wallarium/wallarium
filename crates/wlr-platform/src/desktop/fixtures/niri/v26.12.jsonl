@@ -61,9 +61,9 @@
 {"step":"the floating window is active","outputs":{"Virtual-1":{"size":[1280,800],"seen":0.0},"Virtual-2":{"size":[1280,800],"seen":1.0}}}
 {"WorkspaceActiveWindowChanged":{"workspace_id":23,"active_window_id":94}}
 {"WindowClosed":{"id":97}}
-{"step":"fullscreen taken back","outputs":{"Virtual-1":{"size":[1280,800],"seen":0.0},"Virtual-2":{"size":[1280,800],"seen":1.0}}}
+{"step":"the floating window is closed","outputs":{"Virtual-1":{"size":[1280,800],"seen":0.0},"Virtual-2":{"size":[1280,800],"seen":1.0}}}
 {"WindowLayoutsChanged":{"changes":[[94,{"pos_in_scrolling_layout":[1,1],"tile_size":[612.0,767.0],"window_size":[612,767],"tile_pos_in_workspace_view":[16.0,16.0],"window_offset_in_tile":[0.0,0.0]}],[95,{"pos_in_scrolling_layout":[2,1],"tile_size":[612.0,767.0],"window_size":[612,767],"tile_pos_in_workspace_view":[644.0,16.0],"window_offset_in_tile":[0.0,0.0]}],[96,{"pos_in_scrolling_layout":[3,1],"tile_size":[612.0,767.0],"window_size":[612,767],"tile_pos_in_workspace_view":[1272.0,16.0],"window_offset_in_tile":[0.0,0.0]}]]}}
-{"step":"windowed","outputs":{"Virtual-1":{"size":[1280,800],"seen":0.077},"Virtual-2":{"size":[1280,800],"seen":1.0}}}
+{"step":"fullscreen taken back","outputs":{"Virtual-1":{"size":[1280,800],"seen":0.077},"Virtual-2":{"size":[1280,800],"seen":1.0}}}
 {"WindowLayoutsChanged":{"changes":[[95,{"pos_in_scrolling_layout":[1,2],"tile_size":[612.0,767.0],"window_size":[612,767],"tile_pos_in_workspace_view":[16.0,799.0],"window_offset_in_tile":[0.0,0.0]}],[96,{"pos_in_scrolling_layout":[2,1],"tile_size":[612.0,767.0],"window_size":[612,767],"tile_pos_in_workspace_view":[644.0,16.0],"window_offset_in_tile":[0.0,0.0]}]]}}
 {"WindowLayoutsChanged":{"changes":[[94,{"pos_in_scrolling_layout":[1,1],"tile_size":[612.0,364.0],"window_size":[612,364],"tile_pos_in_workspace_view":[16.0,16.0],"window_offset_in_tile":[0.0,0.0]}],[95,{"pos_in_scrolling_layout":[1,2],"tile_size":[612.0,364.0],"window_size":[612,364],"tile_pos_in_workspace_view":[16.0,396.0],"window_offset_in_tile":[0.0,0.0]}]]}}
 {"step":"two windows stacked","outputs":{"Virtual-1":{"size":[1280,800],"seen":0.107},"Virtual-2":{"size":[1280,800],"seen":1.0}}}

@@ -16,8 +16,8 @@ impl Size {
 
 /// Share of the output area that windows must cover for `Occluded`.
 pub(crate) const OCCLUDED_COVERAGE: f64 = 0.90;
-/// Rectangles beyond this count are ignored, largest kept (coverage only
-/// shrinks, so the estimate leans towards `Open`). Bounds the union cost.
+/// Rectangles beyond this count are ignored, largest kept, so the union can
+/// only come out smaller. Bounds the union cost.
 pub(crate) const MAX_RECTS: usize = 64;
 
 /// `(x0, y0, x1, y1)` in logical pixels.

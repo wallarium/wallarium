@@ -146,7 +146,7 @@ To save battery, set **On battery** to a lower frame rate or a pause.
 - **Sway and labwc** do not report the lock screen. The picture stops there anyway, but the sound of the wallpaper goes on.
 - **Hyprland** shows the wallpaper through a transparent fullscreen window, where you see it stand still. **niri** 26.12 does the same if its settings have
   `fullscreen-backdrop-color "transparent"`. To keep the wallpaper moving there, give the monitor both `when_fullscreen = "play"` and `when_covered = "play"`:
-  with the first alone it still slows down to 15 frames a second.
+  with the first alone it still slows down to 15 frames a second. With `when_covered = "play"` it no longer slows down behind ordinary windows either.
 
 ## Sound
 

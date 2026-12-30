@@ -203,7 +203,7 @@ fn desktop_visibility_agrees_with_the_screen_of_niri_26_12() {
         ("overview closed", "Virtual-1"),
         ("a floating window opens over fullscreen", "Virtual-1"),
         ("the floating window is active", "Virtual-1"),
-        ("fullscreen taken back", "Virtual-1"),
+        ("the floating window is closed", "Virtual-1"),
         ("tabs fullscreen", "Virtual-1"),
         ("fullscreen on the second monitor", "Virtual-2"),
         ("fullscreen at scale 1.5", "Virtual-2"),
@@ -218,6 +218,23 @@ fn tile(id: u64, (column, index): (u64, u64), size: (f64, f64), pos: Option<(f64
     window["layout"]["pos_in_scrolling_layout"] = json!([column, index]);
     window["layout"]["tile_pos_in_workspace_view"] = json!(pos);
     window
+}
+
+#[test]
+fn desktop_visibility_floating_windows_add_to_placed_columns() {
+    let column = || tile(1, (1, 1), HALF, Some((12., 60.)));
+    let beside = floating(2, 1, HALF, Some((1158., 60.)));
+    assert_eq!(
+        raw(vec![column(), beside], Some(1)),
+        Visibility::Occluded,
+        "over the other half"
+    );
+    let above = floating(2, 1, HALF, Some((12., 60.)));
+    assert_eq!(
+        raw(vec![column(), above], Some(1)),
+        Visibility::Open,
+        "over the column"
+    );
 }
 
 #[test]

@@ -6,9 +6,9 @@
 //! delay for hidden states belongs to the consumer (`desktop_policy`), so it is
 //! applied once. Since 26.12 niri reports where the tiles in view stand
 //! (`tile_pos_in_workspace_view`), so what they cover is measured. An older
-//! niri leaves the position of every tile null, and coverage is a conservative
-//! estimate over the possible view offsets. When in doubt the result leans
-//! towards `Open`.
+//! niri leaves the position of every tile null, and coverage is an estimate
+//! that assumes the strip never stands away from the screen edge. Where it
+//! does, the estimate may take an open wallpaper for a covered one.
 use std::collections::BTreeMap;
 
 use serde_json::Value;
@@ -429,13 +429,18 @@ fn estimated(
     }
 }
 
-/// Smallest area covered in any view that niri could plausibly show.
+/// Smallest area covered in any view with the strip kept to the screen edges.
 ///
 /// Columns are laid out without gaps (unknown, so ignoring them under-counts).
-/// The view of width `size.width` must contain the anchor (active) column and,
-/// as niri's default `center-focused-column "never"` keeps it, stay inside the
-/// strip. Without an anchor every column is tried. The minimum over those views
-/// is taken, since the actual scroll offset is not reported.
+/// The view of width `size.width` must contain the anchor (active) column and is
+/// assumed to stay inside the strip. Without an anchor every column is tried.
+/// The minimum over those views is taken, since the actual scroll offset is not
+/// reported.
+///
+/// niri does move the view past the end of the strip: after `center-column`, or
+/// when the last column is narrow again after a maximize. It reports nothing
+/// that tells such a view apart, and the area is then overestimated: a wallpaper
+/// in plain sight may count as covered.
 ///
 /// A view covers its visible column areas plus the floating area outside the
 /// visible column strips. The vertical tile position is not reported either, so
