@@ -14,7 +14,7 @@
 set -eu
 umask 022
 
-VERSION='0.2.0'
+VERSION='0.2.1'
 SITE=https://wallarium.github.io/wallarium
 GITHUB=https://github.com/wallarium/wallarium
 PACKAGES=https://github.com/wallarium/wallarium/releases/download/packages
@@ -28,7 +28,7 @@ REPOSITORY_VERSION='1-1'
 REPOSITORY_DEB='wallarium-repository_1-1_amd64.deb 5bb8de609db52032ea50d59b4a21dea61148986b5ade36be7fd85eaaaf155df4'
 REPOSITORY_RPM='wallarium-repository-1-1.x86_64.rpm 9615a42c06b94512cbeeb2dd93c2acb4f677481063d5c11a035b630992a130d3'
 REPOSITORY_PACMAN='wallarium-repository-1-1-x86_64.pkg.tar.zst b8fdff23115da7f704feb66068a06e49bae928e13bb172a0c146cdae326d350e'
-ARCHIVE_SHA256='31d97883213d4e5df272b6060ff3b9585958de4db0e74330c9132a72c29ff292'
+ARCHIVE_SHA256='698e376ed811943079d11b7f7ebfa15fda07200017400a7d6a99d4c22580fb4e'
 UNINSTALL_SHA256='ca5819cc738e71d03e151006c7472bc862e8dc8b55258e0e525fe69f2b6bc682'
 LEFTOVERS_SHA256='f0af46aedecc5cf3d13e7fde7956a605349786c9093807b78d72f69c967fa6a6'
 GLIBC=2.39
