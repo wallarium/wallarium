@@ -151,6 +151,157 @@ fn desktop_visibility_classifies_layouts_by_table() {
     }
 }
 
+/// The EventStream of niri 26.12 on two 1280x800 monitors while windows were
+/// opened, scrolled, stacked, tabbed, floated and made fullscreen. The lines
+/// between the events are the steps: what was done and, measured on
+/// screenshots taken right after it, the share of the wallpaper in sight on
+/// every monitor.
+const RECORDING: &str = include_str!("fixtures/niri/v26.12.jsonl");
+
+#[test]
+fn desktop_visibility_agrees_with_the_screen_of_niri_26_12() {
+    let mut detector = Detector::default();
+    let mut fullscreen = Vec::new();
+    let mut steps = 0;
+    for line in RECORDING.lines() {
+        let line: Value = serde_json::from_str(line).unwrap();
+        let Some(step) = line["step"].as_str() else {
+            detector.on_event(&line);
+            assert_eq!(detector.fault(), None, "{line}");
+            continue;
+        };
+        steps += 1;
+        for (output, screen) in line["outputs"].as_object().unwrap() {
+            let (width, height) = pair(&screen["size"]).unwrap();
+            let size = Size { width, height };
+            detector.set_output(output, Some(size)).unwrap();
+            let visibility = detector.classify(output);
+            let covered = screen["seen"].as_f64().unwrap() <= 1. - OCCLUDED_COVERAGE;
+            let told = match step {
+                // Zoomed out, the workspaces no longer stand where the events say.
+                "overview over fullscreen" => false,
+                // The events are the same as with the small tab shown.
+                "the tall tab beside the active column" => false,
+                _ => covered,
+            };
+            assert_eq!(
+                visibility.is_hidden(),
+                told,
+                "{step}: {output} is {visibility:?}, {screen}"
+            );
+            if visibility == Visibility::Fullscreen {
+                fullscreen.push((step.to_owned(), output.to_owned()));
+            }
+        }
+    }
+    assert_eq!(steps, 43, "the whole recording was replayed");
+    let expected = [
+        ("maximized to the edges", "Virtual-1"),
+        ("fullscreen", "Virtual-1"),
+        ("fullscreen again", "Virtual-1"),
+        ("fullscreen workspace", "Virtual-1"),
+        ("overview closed", "Virtual-1"),
+        ("a floating window opens over fullscreen", "Virtual-1"),
+        ("the floating window is active", "Virtual-1"),
+        ("fullscreen taken back", "Virtual-1"),
+        ("tabs fullscreen", "Virtual-1"),
+        ("fullscreen on the second monitor", "Virtual-2"),
+        ("fullscreen at scale 1.5", "Virtual-2"),
+    ]
+    .map(|(step, output)| (step.to_owned(), output.to_owned()));
+    assert_eq!(fullscreen, expected);
+}
+
+/// A tile as niri 26.12 reports it: tile `index` of `column` on workspace 1.
+fn tile(id: u64, (column, index): (u64, u64), size: (f64, f64), pos: Option<(f64, f64)>) -> Value {
+    let mut window = tiled(id, 1, column, size);
+    window["layout"]["pos_in_scrolling_layout"] = json!([column, index]);
+    window["layout"]["tile_pos_in_workspace_view"] = json!(pos);
+    window
+}
+
+#[test]
+fn desktop_visibility_shown_tab_is_not_guessed() {
+    use Visibility::*;
+    let small = (1134.4, 400.);
+    let (left, right) = (Some((12., 60.)), Some((1158., 60.)));
+    let cases: Vec<(&str, Vec<Value>, Option<u64>, Visibility)> = vec![
+        (
+            "a tall tab may be hidden behind a small one",
+            vec![
+                tile(1, (1, 1), HALF, left),
+                tile(2, (1, 2), small, left),
+                tile(3, (2, 1), HALF, right),
+            ],
+            Some(3),
+            Open,
+        ),
+        (
+            "the active tab is the shown one",
+            vec![
+                tile(1, (1, 1), HALF, left),
+                tile(2, (1, 2), small, left),
+                tile(3, (2, 1), HALF, right),
+            ],
+            Some(1),
+            Occluded,
+        ),
+        (
+            "tabs of one size cover the same whichever is shown",
+            vec![
+                tile(1, (1, 1), HALF, left),
+                tile(2, (1, 2), HALF, left),
+                tile(3, (2, 1), HALF, right),
+            ],
+            Some(3),
+            Occluded,
+        ),
+        (
+            "the shown tab may be the narrow one, out of view",
+            vec![
+                tile(1, (1, 1), HALF, Some((-500., 60.))),
+                tile(2, (1, 2), (400., 1368.), None),
+                tile(3, (2, 1), (1654., 1440.), Some((650., 0.))),
+            ],
+            Some(3),
+            Open,
+        ),
+        (
+            "stacked tiles are all shown",
+            vec![
+                tile(1, (1, 1), (2280., 678.), Some((12., 60.))),
+                tile(2, (1, 2), (2280., 678.), Some((12., 750.))),
+                tile(3, (1, 3), (2280., 678.), None),
+            ],
+            Some(3),
+            Occluded,
+        ),
+    ];
+    for (name, windows, active, expected) in cases {
+        assert_eq!(raw(windows, active), expected, "{name}");
+    }
+}
+
+#[test]
+fn desktop_visibility_tile_without_a_position_is_out_of_view_only_on_a_niri_that_reports_them() {
+    let full = (2280., 1368.);
+    let unplaced = |detector: &mut Detector| {
+        detector.on_event(&json!({"WindowsChanged":{"windows":[tile(1, (1, 1), full, None)]}}));
+    };
+    let mut detector = detector(vec![tile(1, (1, 1), full, None)], Some(1));
+    assert_eq!(detector.classify(OUT), Visibility::Occluded, "older niri");
+    detector
+        .on_event(&json!({"WindowsChanged":{"windows":[tile(1, (1, 1), full, Some((12., 60.)))]}}));
+    assert_eq!(detector.classify(OUT), Visibility::Occluded, "in view");
+    unplaced(&mut detector);
+    assert_eq!(detector.classify(OUT), Visibility::Open, "out of view");
+    // The next connection may lead to another niri.
+    detector.disconnect();
+    detector.on_event(&json!({"WorkspacesChanged":{"workspaces":[workspace(1,OUT,true,Some(1))]}}));
+    unplaced(&mut detector);
+    assert_eq!(detector.classify(OUT), Visibility::Occluded, "older niri");
+}
+
 #[test]
 fn desktop_visibility_unknown_without_snapshot_size_or_layout() {
     let mut detector = Detector::default();

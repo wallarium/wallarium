@@ -1,11 +1,10 @@
 //! Compositor-neutral coverage geometry shared by the layout adapters.
 //!
 //! An adapter turns its compositor's layout into rectangles in logical
-//! pixels; this module decides how much of an output they hide. niri feeds
-//! its own estimate of the scrolling strip through [`RectUnion`]; adapters
-//! whose compositor reports absolute window geometry and an explicit
-//! fullscreen flag (sway, Hyprland) build an [`OutputView`] and call
-//! [`OutputView::classify`].
+//! pixels; this module decides how much of an output they hide. An adapter
+//! that knows where the windows stand builds an [`OutputView`] and calls
+//! [`OutputView::classify`]. Only niri before 26.12 does not say where its
+//! tiles stand: its estimate of the scrolling strip uses [`RectUnion`].
 use super::{Size, Visibility};
 
 impl Size {
@@ -79,9 +78,10 @@ impl RectUnion {
     }
 }
 
-/// What a compositor shows on one output, in its global logical layout
-/// coordinates: the output rectangle, the windows of the visible
-/// workspace(s), and whether one of them is fullscreen on it.
+/// What a compositor shows on one output, in the logical coordinates that the
+/// adapter uses for both the output and its windows: the output rectangle, the
+/// windows of the visible workspace(s), and whether one of them is fullscreen
+/// on it.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct OutputView {
     pub(crate) area: Rect,
@@ -113,7 +113,7 @@ impl OutputView {
         let clipped = self
             .windows
             .iter()
-            .map(|w| (w.0.max(x0), w.1.max(y0), w.2.min(x1), w.3.min(y1)))
+            .map(|window| clip(*window, self.area))
             .collect();
         if RectUnion::new(clipped).area() >= OCCLUDED_COVERAGE * total {
             Visibility::Occluded
@@ -121,6 +121,17 @@ impl OutputView {
             Visibility::Open
         }
     }
+}
+
+/// The part of `rect` inside `area`; inverted (so empty for [`RectUnion`])
+/// when they do not meet.
+pub(crate) fn clip(rect: Rect, area: Rect) -> Rect {
+    (
+        rect.0.max(area.0),
+        rect.1.max(area.1),
+        rect.2.min(area.2),
+        rect.3.min(area.3),
+    )
 }
 
 /// A rectangle from an origin and a size; `None` unless every value is

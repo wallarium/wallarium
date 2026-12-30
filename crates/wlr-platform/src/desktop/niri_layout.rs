@@ -4,14 +4,16 @@
 //! Pure logic: the caller feeds parsed EventStream events and the logical size
 //! of each watched output, and reads the unfiltered classification. The enter
 //! delay for hidden states belongs to the consumer (`desktop_policy`), so it is
-//! applied once. niri does not report the scrolling
-//! view offset (`tile_pos_in_workspace_view` is null for tiles), so coverage is a
-//! conservative estimate: when in doubt the result leans towards `Open`.
+//! applied once. Since 26.12 niri reports where the tiles in view stand
+//! (`tile_pos_in_workspace_view`), so what they cover is measured. An older
+//! niri leaves the position of every tile null, and coverage is a conservative
+//! estimate over the possible view offsets. When in doubt the result leans
+//! towards `Open`.
 use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use super::super::coverage::{OCCLUDED_COVERAGE, RectUnion};
+use super::super::coverage::{OCCLUDED_COVERAGE, OutputView, Rect, RectUnion, clip, rect};
 use super::super::{DesktopError, Size, Visibility};
 
 const MAX_WINDOWS: usize = 4096;
@@ -21,9 +23,20 @@ const MAX_OUTPUTS: usize = 32;
 const EDGE_SLACK: f64 = 1.0;
 
 #[derive(Debug, Clone, Copy)]
-enum Placement {
-    Tiled { column: u64, tile: Size },
-    Floating { tile: Size, pos: Option<(f64, f64)> },
+struct Placement {
+    /// Column of the scrolling strip; `None` for a floating window.
+    column: Option<u64>,
+    size: Size,
+    /// Tile position on the output. `None` for a tile out of view, and for
+    /// every tile of a niri older than 26.12.
+    pos: Option<(f64, f64)>,
+}
+impl Placement {
+    /// The tile in output coordinates, not clipped.
+    fn rect(&self) -> Option<Rect> {
+        let (x, y) = self.pos?;
+        rect(x, y, self.size.width, self.size.height)
+    }
 }
 #[derive(Debug)]
 struct Window {
@@ -44,6 +57,10 @@ pub struct Detector {
     windows: Option<BTreeMap<u64, Window>>,
     workspaces: Option<BTreeMap<u64, Workspace>>,
     overview: bool,
+    /// Whether this niri reports tile positions. A property of the running
+    /// niri, not of a layout: learnt from the first tile with a position and
+    /// kept until the stream ends, so that a tile without one is out of view.
+    tile_positions: bool,
     /// Watched output -> logical size; `None` keeps it `Unknown`.
     outputs: BTreeMap<String, Option<Size>>,
     fault: Option<&'static str>,
@@ -94,6 +111,7 @@ impl Detector {
         self.windows = None;
         self.workspaces = None;
         self.overview = false;
+        self.tile_positions = false;
         self.fault = None;
     }
 
@@ -206,6 +224,17 @@ impl Detector {
             }
             _ => {} // Focus, urgency, config, casts and future events do not move tiles.
         }
+        if !self.tile_positions {
+            self.tile_positions = self
+                .windows
+                .iter()
+                .flat_map(BTreeMap::values)
+                .any(|window| {
+                    window
+                        .placement
+                        .is_some_and(|placed| placed.column.is_some() && placed.pos.is_some())
+                });
+        }
         Ok(())
     }
 }
@@ -242,17 +271,15 @@ fn placement(floating: Option<bool>, layout: &Value) -> Option<Placement> {
     if width < 0. || height < 0. {
         return None;
     }
-    let tile = Size { width, height };
-    match floating? {
-        false => Some(Placement::Tiled {
-            column: layout["pos_in_scrolling_layout"].get(0)?.as_u64()?,
-            tile,
-        }),
-        true => Some(Placement::Floating {
-            tile,
-            pos: pair(&layout["tile_pos_in_workspace_view"]),
-        }),
-    }
+    let column = match floating? {
+        false => Some(layout["pos_in_scrolling_layout"].get(0)?.as_u64()?),
+        true => None,
+    };
+    Some(Placement {
+        column,
+        size: Size { width, height },
+        pos: pair(&layout["tile_pos_in_workspace_view"]),
+    })
 }
 
 fn classify(detector: &Detector, output: &str, size: Option<Size>) -> Visibility {
@@ -270,80 +297,136 @@ fn classify(detector: &Detector, output: &str, size: Option<Size>) -> Visibility
     let (Some((&workspace_id, workspace)), None) = (active.next(), active.next()) else {
         return Visibility::Unknown;
     };
-    let members = || {
-        windows
-            .iter()
-            .filter(|(_, window)| window.workspace == Some(workspace_id))
-    };
-    if members().any(|(_, window)| window.placement.is_none()) {
-        return Visibility::Unknown;
-    }
-    let mut columns: BTreeMap<u64, Size> = BTreeMap::new();
     let mut floating = Vec::new();
-    for (id, window) in members() {
-        match window.placement {
-            None => {} // Rejected above.
-            Some(Placement::Tiled { column, tile }) => {
-                let full = tile.width >= size.width - EDGE_SLACK
-                    && tile.height >= size.height - EDGE_SLACK;
-                if full && workspace.active_window == Some(*id) {
-                    return Visibility::Fullscreen;
-                }
-                let entry = columns.entry(column).or_insert(Size {
-                    width: 0.,
-                    height: 0.,
-                });
-                entry.width = entry.width.max(tile.width);
-                entry.height += tile.height;
-            }
-            Some(Placement::Floating {
-                tile,
-                pos: Some(pos),
-            }) => {
-                let rect = clip(pos, tile, size);
-                if rect.0 <= EDGE_SLACK
-                    && rect.1 <= EDGE_SLACK
-                    && rect.2 >= size.width - EDGE_SLACK
-                    && rect.3 >= size.height - EDGE_SLACK
-                {
-                    return Visibility::Fullscreen;
-                }
-                floating.push(rect);
-            }
-            // Position unknown: cannot place it, so it adds no coverage.
-            Some(Placement::Floating { pos: None, .. }) => {}
+    let mut columns: BTreeMap<u64, Vec<(u64, Placement)>> = BTreeMap::new();
+    for (&id, window) in windows
+        .iter()
+        .filter(|(_, window)| window.workspace == Some(workspace_id))
+    {
+        let Some(placement) = window.placement else {
+            return Visibility::Unknown;
+        };
+        match placement.column {
+            Some(column) => columns.entry(column).or_default().push((id, placement)),
+            // Without a position it cannot be placed, so it covers nothing.
+            None => floating.extend(placement.rect()),
         }
     }
-    if columns.is_empty() && floating.is_empty() {
-        return Visibility::Open;
+    if detector.tile_positions {
+        placed(&columns, workspace.active_window, floating, size)
+    } else {
+        estimated(&columns, workspace.active_window, floating, size)
     }
-    let anchor = workspace
-        .active_window
-        .and_then(|id| windows.get(&id))
-        .filter(|window| window.workspace == Some(workspace_id))
-        .and_then(|window| match window.placement {
-            Some(Placement::Tiled { column, .. }) => Some(column),
-            _ => None,
-        });
+}
+
+/// The output in its own coordinates, in which niri places the windows.
+fn output_area(size: Size) -> Rect {
+    (0., 0., size.width, size.height)
+}
+
+/// Whether `rect` reaches all four edges of the output.
+fn fills(rect: &Rect, size: Size) -> bool {
+    rect.0 <= EDGE_SLACK
+        && rect.1 <= EDGE_SLACK
+        && rect.2 >= size.width - EDGE_SLACK
+        && rect.3 >= size.height - EDGE_SLACK
+}
+
+/// Visibility when niri reports where the tiles stand.
+fn placed(
+    columns: &BTreeMap<u64, Vec<(u64, Placement)>>,
+    active: Option<u64>,
+    floating: Vec<Rect>,
+    size: Size,
+) -> Visibility {
+    let mut windows = floating;
+    for tiles in columns.values() {
+        windows.extend(shown(tiles, active));
+    }
+    OutputView {
+        area: output_area(size),
+        fullscreen: windows.iter().any(|window| fills(window, size)),
+        windows,
+    }
+    .classify()
+}
+
+/// The rectangles that the tiles of one column are sure to cover.
+///
+/// Stacked tiles stand one below another and are all shown. Tabs share their
+/// top edge, only one of them is shown, and niri does not say which: it is the
+/// active window if that is one of them, otherwise only the area common to all
+/// the tabs is sure. With fewer than two positions the tops cannot tell a
+/// stack from tabs, and the column is taken for tabs.
+fn shown(tiles: &[(u64, Placement)], active: Option<u64>) -> Vec<Rect> {
+    let mut tops: Vec<f64> = tiles
+        .iter()
+        .filter_map(|(_, tile)| tile.pos.map(|pos| pos.1))
+        .collect();
+    tops.sort_by(f64::total_cmp);
+    if tops.len() > 1 && tops.windows(2).all(|pair| pair[0] < pair[1]) {
+        return tiles.iter().filter_map(|(_, tile)| tile.rect()).collect();
+    }
+    if let Some((_, tile)) = tiles.iter().find(|(id, _)| Some(*id) == active) {
+        return tile.rect().into_iter().collect();
+    }
+    tiles
+        .iter()
+        .map(|(_, tile)| tile.rect())
+        .reduce(|common, tab| Some(clip(common?, tab?)))
+        .flatten()
+        .into_iter()
+        .collect()
+}
+
+/// Visibility when niri reports only the sizes of the tiles (before 26.12).
+fn estimated(
+    columns: &BTreeMap<u64, Vec<(u64, Placement)>>,
+    active: Option<u64>,
+    floating: Vec<Rect>,
+    size: Size,
+) -> Visibility {
+    // The place of a tile is unknown: only the active one is sure to be in view.
+    let active_fills = columns.values().flatten().any(|(id, tile)| {
+        Some(*id) == active
+            && tile.size.width >= size.width - EDGE_SLACK
+            && tile.size.height >= size.height - EDGE_SLACK
+    });
+    if active_fills || floating.iter().any(|window| fills(window, size)) {
+        return Visibility::Fullscreen;
+    }
+    let anchor = columns
+        .iter()
+        .find(|(_, tiles)| tiles.iter().any(|(id, _)| Some(*id) == active))
+        .map(|(column, _)| *column);
+    let columns = columns
+        .iter()
+        .map(|(column, tiles)| {
+            let sum = |sum: Size, (_, tile): &(u64, Placement)| Size {
+                width: sum.width.max(tile.size.width),
+                height: sum.height + tile.size.height,
+            };
+            let empty = Size {
+                width: 0.,
+                height: 0.,
+            };
+            (*column, tiles.iter().fold(empty, sum))
+        })
+        .collect();
     // Floating windows sit above the tiles: their union counts on its own, and
     // their part outside the visible columns adds to the tiled coverage.
-    let floating = RectUnion::new(floating);
+    let floating = RectUnion::new(
+        floating
+            .into_iter()
+            .map(|window| clip(window, output_area(size)))
+            .collect(),
+    );
     let covered = tiled_area(&columns, anchor, size, &floating).max(floating.area());
     if covered >= OCCLUDED_COVERAGE * size.width * size.height {
         Visibility::Occluded
     } else {
         Visibility::Open
     }
-}
-
-/// `(x0, y0, x1, y1)` clipped to the output.
-fn clip(pos: (f64, f64), tile: Size, size: Size) -> (f64, f64, f64, f64) {
-    (
-        pos.0.clamp(0., size.width),
-        pos.1.clamp(0., size.height),
-        (pos.0 + tile.width).clamp(0., size.width),
-        (pos.1 + tile.height).clamp(0., size.height),
-    )
 }
 
 /// Smallest area covered in any view that niri could plausibly show.
